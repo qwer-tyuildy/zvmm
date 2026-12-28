@@ -1,0 +1,8 @@
+*.qcow2
+*.iso
+*.img
+*.ppm
+zig-out/
+.zig-cache/
+cache/
+images/

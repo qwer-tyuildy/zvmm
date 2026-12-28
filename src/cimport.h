@@ -1,0 +1,27 @@
+#ifndef ZVMM_CIMPORT_H
+#define ZVMM_CIMPORT_H
+#include "dbus_shim.h"
+#include "gpu_shim.h"
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <stdio.h>
+#include <errno.h>
+#include <linux/input.h>
+#include <linux/input-event-codes.h>
+#include <dirent.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <signal.h>
+#endif

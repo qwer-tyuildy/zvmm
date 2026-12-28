@@ -1,0 +1,165 @@
+# Real Linux guest test/demo config: 9 Alpine 3.25 cloud VMs + 1 admin VM.
+# Requires `scripts/make_alpine_vms.sh` to create overlays and cloud-init seeds.
+
+[system]
+run_dir = "/tmp/zvmm"
+memory_budget = "6G"
+qemu = "qemu-system-x86_64"
+dbus_daemon = "dbus-daemon"
+virtiofsd = "/usr/libexec/virtiofsd"
+share_dir = "/tmp/zvmm/share"
+share_tag = "share"
+
+[[vm]]
+name = "vm0"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm0.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm0.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2201-:22"]
+shares = ["config:/tmp/zvmm/config-share"]
+
+[[vm]]
+name = "vm1"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm1.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm1.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2202-:22"]
+
+[[vm]]
+name = "vm2"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm2.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm2.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2203-:22"]
+
+[[vm]]
+name = "vm3"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm3.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm3.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2204-:22"]
+
+[[vm]]
+name = "vm4"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm4.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm4.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2205-:22"]
+
+[[vm]]
+name = "vm5"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm5.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm5.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2206-:22"]
+
+[[vm]]
+name = "vm6"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm6.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm6.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2207-:22"]
+
+[[vm]]
+name = "vm7"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm7.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm7.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2208-:22"]
+
+[[vm]]
+name = "vm8"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm8.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm8.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2209-:22"]
+
+[[vm]]
+name = "admin"
+role = "admin"
+memory = "512M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-admin.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-admin.iso"
+serial = true
+autostart = false
+grid = false
+evictable = false
+network = "user"
+hostfwd = ["tcp:127.0.0.1:2210-:22"]
+control_port = true
+shares = ["config:/tmp/zvmm/config-share"]

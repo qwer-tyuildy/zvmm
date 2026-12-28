@@ -1,0 +1,140 @@
+# Full integration test config: 9 Alpine VMs on a shared tap bridge.
+# Static IPs: vm0..vm8 = 10.99.0.11..19/24, host bridge = 10.99.0.1/24.
+# Requires `make_alpine_vms.sh /tmp/zvmm 9 tap`.
+
+[system]
+run_dir = "/tmp/zvmm"
+memory_budget = "5G"
+qemu = "qemu-system-x86_64"
+dbus_daemon = "dbus-daemon"
+virtiofsd = "/usr/libexec/virtiofsd"
+bridge = "zvmm-br0"
+share_dir = "/tmp/zvmm/share"
+share_tag = "share"
+
+[[vm]]
+name = "vm0"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm0.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm0.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+shares = ["config:/tmp/zvmm/config-share"]
+
+[[vm]]
+name = "vm1"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm1.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm1.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm2"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm2.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm2.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm3"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm3.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm3.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm4"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm4.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm4.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm5"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm5.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm5.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm6"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm6.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm6.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm7"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm7.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm7.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"
+
+[[vm]]
+name = "vm8"
+memory = "384M"
+vcpus = 1
+video = "virtio-2d"
+disk = "/tmp/zvmm/disks/alpine-vm8.qcow2"
+disk_if = "virtio"
+cdrom = "/tmp/zvmm/seeds/seed-vm8.iso"
+serial = true
+autostart = true
+grid = true
+evictable = false
+network = "tap"

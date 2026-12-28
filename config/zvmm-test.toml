@@ -1,0 +1,123 @@
+# zvmm test configuration: 9 boot-sector test VMs + 1 admin VM.
+# Each VM is a 128MB SeaBIOS boot-sector guest (fast, no guest OS needed).
+# Budget 512M allows 4 running VMs (vm0, vm1 stay; 2 on-demand slots).
+
+[system]
+run_dir = "/tmp/zvmm"
+memory_budget = "512M"
+qemu = "qemu-system-x86_64"
+dbus_daemon = "dbus-daemon"
+virtiofsd = "/usr/libexec/virtiofsd"
+
+[[vm]]
+name = "vm0"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-0.img"
+disk_if = "ide"
+autostart = true
+grid = true
+evictable = false
+
+[[vm]]
+name = "vm1"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-1.img"
+disk_if = "ide"
+autostart = true
+grid = true
+evictable = false
+
+[[vm]]
+name = "vm2"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-2.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm3"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-3.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm4"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-4.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm5"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-5.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm6"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-6.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm7"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-7.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "vm8"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-8.img"
+disk_if = "ide"
+autostart = false
+grid = true
+evictable = true
+
+[[vm]]
+name = "admin"
+role = "admin"
+memory = "128M"
+vcpus = 1
+video = "vga"
+disk = "/tmp/zvmm/disk-9.img"
+disk_if = "ide"
+autostart = false
+grid = false
+evictable = false
+control_port = true
+shares = ["config:/tmp/zvmm/config-share"]
