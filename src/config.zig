@@ -35,6 +35,7 @@ pub const VmConfig = struct {
     usb_buses: ?[]const u8 = null,
     audio: ?[]const u8 = null,
     hyperv: bool = false,
+    overlay_cursor: bool = false,
     hostfwd: [MAX_HOSTFWD]?[]const u8 = @splat(null),
     hostfwd_count: usize = 0,
     shares: [MAX_SHARES]?[]const u8 = @splat(null),
@@ -322,6 +323,8 @@ pub fn parse(ally: std.mem.Allocator, text: []const u8) ParseError!Config {
                     cur.audio = if (val.len > 0 and val[0] == '"') try parseQuoted(ally, val) else ally.dupe(u8, trim(val)) catch return error.OutOfMemory;
                 } else if (std.mem.eql(u8, key, "hyperv")) {
                     cur.hyperv = try parseBool(val);
+                } else if (std.mem.eql(u8, key, "overlay_cursor")) {
+                    cur.overlay_cursor = try parseBool(val);
                 } else if (std.mem.eql(u8, key, "hostfwd")) {
                     var tmp: [MAX_HOSTFWD]?[]const u8 = @splat(null);
                     var n: usize = 0;

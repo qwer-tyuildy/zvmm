@@ -63,8 +63,14 @@ chmod +x "$R/usr/bin/up2k-server"
 mkdir -p "$R/usr/sbin"
 cp /usr/sbin/nft "$R/usr/sbin/nft"
 mkdir -p "$R/usr/share/fonts/zvmm"
-if [ -f /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ]; then
+FONT_SRC="${ZVMM_FONT:-$ROOT/cache/fonts/NotoSansMonoCJKsc-Regular.otf}"
+if [ -f "$FONT_SRC" ]; then
+    cp "$FONT_SRC" "$R/usr/share/fonts/zvmm/cjk.ttc"
+elif [ -f /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ]; then
     cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc "$R/usr/share/fonts/zvmm/cjk.ttc"
+else
+    echo "missing Chinese UI font: $FONT_SRC" >&2
+    exit 1
 fi
 cp "$ROOT/scripts/zvmm-update.sh" "$R/usr/bin/zvmm-update"
 chmod +x "$R/usr/bin/zvmm-update"
@@ -77,6 +83,22 @@ cp -a /etc/dbus-1/. "$R/etc/dbus-1/" 2>/dev/null || true
 cp -a /usr/share/qemu/. "$R/usr/share/qemu/"
 cp -a /usr/share/seabios/. "$R/usr/share/seabios/"
 cp -a /usr/lib/x86_64-linux-gnu/qemu/. "$R/usr/lib/x86_64-linux-gnu/qemu/"
+# QEMU dbus display assert(tex_id) crashes the VM if a display driver briefly
+# submits a scanout with tex_id=0 during modeset/driver install.  Route that
+# case to the existing export-failure path instead of aborting QEMU.
+python3 - "$R/usr/lib/x86_64-linux-gnu/qemu/ui-dbus.so" <<'PYDBUS'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, 'rb').read())
+off = 0x24890
+old = bytes.fromhex('0f846330ffff')
+new = bytes.fromhex('0f84b2000000')
+if d[off:off+6] == old:
+    d[off:off+6] = new
+    open(p, 'wb').write(d)
+elif d[off:off+6] != new:
+    raise SystemExit('ui-dbus.so: unexpected code at patch offset')
+PYDBUS
 printf 'root:x:0:0:root:/root:/bin/sh\nmessagebus:x:101:101:messagebus:/run/dbus:/bin/sh\n' > "$R/etc/passwd"
 printf 'root:x:0:\nmessagebus:x:101:\n' > "$R/etc/group"
 printf '0123456789abcdef0123456789abcdef\n' > "$R/etc/machine-id"

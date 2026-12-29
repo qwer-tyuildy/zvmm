@@ -265,19 +265,6 @@ static void drm_poll_events(void)
         }
         g_active_bo = g_inflight_bo;
         g_inflight_bo = NULL;
-        if (g_pending_bo) {
-            uint32_t fb = fb_for_bo(g_pending_bo);
-            if (fb && drmModePageFlip(g_drm_fd, g_crtc, fb,
-                                      DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
-                g_inflight_bo = g_pending_bo;
-                g_pending_bo = NULL;
-                g_flip_pending = 1;
-                g_flip_done = 0;
-            } else if (errno != EBUSY) {
-                if (g_gbm_surf) gbm_surface_release_buffer(g_gbm_surf, g_pending_bo);
-                g_pending_bo = NULL;
-            }
-        }
     }
 }
 
@@ -754,6 +741,17 @@ int zgpu_present(void)
     g_last_draw_calls = g_draw_calls;
     g_last_frame_quads = g_frame_quads;
     drm_poll_events();
+    // Never queue multiple scanout buffers: wait briefly for the previous
+    // flip to complete, otherwise drop this frame (it is redrawn next tick).
+    // This prevents an old 3x3 or fullscreen buffer from being re-presented
+    // after a layout switch.
+    if (g_flip_pending) {
+        for (int i = 0; i < 6 && g_flip_pending; i++) {
+            struct pollfd pfd = { .fd = g_drm_fd, .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 10) > 0) drm_poll_events();
+        }
+        if (g_flip_pending) return 0;
+    }
     if (!eglSwapBuffers(g_egl_disp, g_egl_surf)) {
         fprintf(stderr, "gpu: eglSwapBuffers failed err=0x%x\n", eglGetError());
         return -1;
@@ -779,30 +777,16 @@ int zgpu_present(void)
         g_present_started = 1;
         return 0;
     }
-    if (!g_flip_pending) {
-        /* A previously queued pending BO (if any) is superseded by this
-         * newer frame; release it before issuing the flip. */
-        if (g_pending_bo) {
-            if (g_gbm_surf) gbm_surface_release_buffer(g_gbm_surf, g_pending_bo);
-            g_pending_bo = NULL;
-        }
-        g_flip_done = 0;
-        int rc = drmModePageFlip(g_drm_fd, g_crtc, fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL);
-        if (rc == 0) {
-            g_inflight_bo = bo;
-            g_flip_pending = 1;
-            return 0;
-        }
-        if (rc != 0 && errno != EBUSY) {
-            fprintf(stderr, "gpu: drmModePageFlip failed rc=%d errno=%d\n", rc, errno);
-            gbm_surface_release_buffer(g_gbm_surf, bo);
-            return -1;
-        }
+    g_flip_done = 0;
+    int rc = drmModePageFlip(g_drm_fd, g_crtc, fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+    if (rc == 0) {
+        g_inflight_bo = bo;
+        g_flip_pending = 1;
+        return 0;
     }
-    /* A flip is already in flight: keep only the newest pending frame. */
-    if (g_pending_bo) gbm_surface_release_buffer(g_gbm_surf, g_pending_bo);
-    g_pending_bo = bo;
-    return 0;
+    fprintf(stderr, "gpu: drmModePageFlip failed rc=%d errno=%d\n", rc, errno);
+    gbm_surface_release_buffer(g_gbm_surf, bo);
+    return -1;
 }
 
 void zgpu_readback_bgra(uint8_t *dst)

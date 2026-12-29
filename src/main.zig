@@ -102,6 +102,15 @@ const Slot = struct {
     cursor_y: i32 = 0,
     cursor_on: bool = false,
     cursor_defined: bool = false,
+    // Guest uses a composited software cursor in its framebuffer (old
+    // VioGpuDod fallback).  Its QEMU cursor plane is redundant; suppress it
+    // even if the driver later emits a non-(0,0) MouseSet while changing
+    // pointer shapes (e.g. Windows busy cursor during USB hotplug).
+    cursor_soft: bool = false,
+    cursor_park_seen: bool = false,
+    overlay_cursor: bool = false,
+    last_upd_ms: i64 = 0,
+    prev_upd_ms: i64 = 0,
     cursor_upload: bool = false,
     cursor_data: ?[*]u8 = null,
     cursor_tex: c_int = 0,
@@ -550,6 +559,7 @@ fn gridHoverUsesGuestCompositedCursor(app: *App) bool {
     if (app.layout_focus or app.modal != .none or app.menu_open) return false;
     if (!guestCursorOnScreen(app, app.focused)) return false;
     const vm = &app.vms[app.focused];
+    if (vm.overlay_cursor) return false;
     // VioGpuDod parks the hardware sprite at (0,0) while DWM composites a
     // software cursor into the guest framebuffer.  In grid mode that cursor
     // is already visible inside the tile, so drawing the host arrow too
@@ -558,12 +568,18 @@ fn gridHoverUsesGuestCompositedCursor(app: *App) bool {
     return vm.cursor_defined;
 }
 
+fn displayOverlayCursorActive(app: *App) bool {
+    if (!app.layout_focus or app.modal != .none or app.menu_open) return false;
+    if (app.focused >= app.count) return false;
+    return app.vms[app.focused].overlay_cursor;
+}
+
 fn drawCursor(app: *App) void {
     if (activeGuestCursor(app)) |gc| {
         drawGuestCursorCpu(app, gc);
         return;
     }
-    if (app.layout_focus and app.modal == .none and !app.menu_open) return;
+    if (app.layout_focus and app.modal == .none and !app.menu_open and !displayOverlayCursorActive(app)) return;
     if (gridHoverUsesGuestCompositedCursor(app)) return;
     const s: i32 = 2;
     for (cursor_bitmap, 0..) |row, oy| {
@@ -841,6 +857,9 @@ fn updateSlotMetadata(app: *App) void {
         const ln = @min(slot.os_label.len, lbl.len);
         @memcpy(slot.os_label[0..ln], lbl[0..ln]);
         slot.os_len = ln;
+        var ocb: [16]u8 = undefined;
+        const oc = parseBlockField(block, "overlay_cursor", &ocb);
+        slot.overlay_cursor = oc.len > 0 and (std.ascii.eqlIgnoreCase(oc, "true") or std.ascii.eqlIgnoreCase(oc, "1") or std.ascii.eqlIgnoreCase(oc, "on") or std.ascii.eqlIgnoreCase(oc, "yes"));
         var macb: [18]u8 = undefined;
         const mac = nameToMacBuf(nm, &macb);
         var ipb: [24]u8 = undefined;
@@ -1016,25 +1035,65 @@ fn sidebarButtonTop(app: *const App) u32 {
     return if (t > 266) t else 266;
 }
 
-fn sidebarButtonRect(app: *const App, idx: usize) Rect {
+const SidebarLayout = struct {
+    rects: [9]Rect,
+    vm_head_y: u32,
+    sys_head_y: u32,
+    tools_head_y: u32,
+    bottom: u32,
+};
+
+fn sidebarLayout(app: *const App) SidebarLayout {
     const sw = sidebarWidth(app);
     const pad = sidebarPad(app);
     const x0 = app.cw - sw + pad;
-    const w = sw - 2 * pad;
-    const bh: u32 = @max(34, @min(50, app.ch / 22));
-    const gap: u32 = @max(6, app.ch / 120);
-    const top = sidebarButtonTop(app);
-    return .{
-        .x = x0,
-        .y = top + @as(u32, @intCast(idx)) * (bh + gap),
-        .w = w,
-        .h = bh,
-    };
+    const w: u32 = if (sw > 2 * pad) sw - 2 * pad else 0;
+    const gap: u32 = @max(6, @min(8, app.ch / 135));
+    const bh: u32 = @max(34, @min(42, app.ch / 25));
+    const head_h: u32 = @max(18, @min(22, app.ch / 45));
+    const grp_gap: u32 = @max(8, gap + 4);
+    const col2: u32 = if (w > gap) (w - gap) / 2 else w;
+    const col3: u32 = if (w > 2 * gap) (w - 2 * gap) / 3 else w;
+    var out: SidebarLayout = undefined;
+    var y = sidebarButtonTop(app);
+
+    // 虚拟机：启动/停止 + 重载/新建
+    out.vm_head_y = y;
+    y += head_h;
+    out.rects[0] = .{ .x = x0, .y = y, .w = col2, .h = bh };
+    out.rects[1] = .{ .x = x0 + col2 + gap, .y = y, .w = col2, .h = bh };
+    y += bh + gap;
+    out.rects[2] = .{ .x = x0, .y = y, .w = col2, .h = bh };
+    out.rects[5] = .{ .x = x0 + col2 + gap, .y = y, .w = col2, .h = bh };
+    y += bh + grp_gap;
+
+    // 系统：重启/关机
+    out.sys_head_y = y;
+    y += head_h;
+    out.rects[3] = .{ .x = x0, .y = y, .w = col2, .h = bh };
+    out.rects[4] = .{ .x = x0 + col2 + gap, .y = y, .w = col2, .h = bh };
+    y += bh + grp_gap;
+
+    // 工具：网络/终端/文件
+    out.tools_head_y = y;
+    y += head_h;
+    out.rects[6] = .{ .x = x0, .y = y, .w = col3, .h = bh };
+    out.rects[7] = .{ .x = x0 + col3 + gap, .y = y, .w = col3, .h = bh };
+    out.rects[8] = .{ .x = x0 + 2 * (col3 + gap), .y = y, .w = col3, .h = bh };
+    y += bh;
+    out.bottom = y;
+    return out;
+}
+
+fn sidebarButtonRect(app: *const App, idx: usize) Rect {
+    if (idx >= 9) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    return sidebarLayout(app).rects[idx];
 }
 
 fn sidebarButtonAt(app: *const App, x: i32, y: i32) ?usize {
+    const lay = sidebarLayout(app);
     for (0..9) |i| {
-        if (pointerInRect(sidebarButtonRect(app, i), x, y)) return i;
+        if (pointerInRect(lay.rects[i], x, y)) return i;
     }
     return null;
 }
@@ -1047,11 +1106,97 @@ fn sidebarButtonLabel(idx: usize) []const u8 {
         3 => "重启系统",
         4 => "关机",
         5 => "新建虚拟机",
-        6 => "网络管理",
-        7 => "命令行",
-        8 => "文件管理",
+        6 => "网络",
+        7 => "终端",
+        8 => "文件",
         else => "",
     };
+}
+
+fn sidebarButtonAccent(idx: usize) u32 {
+    return switch (idx) {
+        0 => 0xFF22C55E,
+        1 => 0xFFF97316,
+        2 => 0xFF3B82F6,
+        3 => 0xFFF59E0B,
+        4 => 0xFFEF4444,
+        5 => 0xFF38BDF8,
+        6 => 0xFFA78BFA,
+        7 => 0xFF34D399,
+        8 => 0xFFFBBF24,
+        else => 0xFF94A3B8,
+    };
+}
+
+fn drawSidebarSection(app: *App, x: u32, y: u32, w: u32, title: []const u8) void {
+    uiText(app, x, y + 4, title, 0xFF7C8DA6, 1);
+    const tw = textWidth(title, 1);
+    if (w > tw + 14) {
+        uiRect(app, x + tw + 8, y + 10, w - tw - 8, 1, 0xFF2A3648);
+    }
+}
+
+fn drawSidebarIcon(app: *App, idx: usize, x: u32, y: u32, color: u32) void {
+    switch (idx) {
+        0 => {
+            // play triangle
+            var row: u32 = 0;
+            while (row < 12) : (row += 1) {
+                const tri: u32 = if (row < 6) row * 2 + 2 else (11 - row) * 2 + 2;
+                uiRect(app, x + 3, y + 2 + row, @min(tri, 12), 1, color);
+            }
+        },
+        1 => uiRect(app, x + 3, y + 3, 10, 10, color),
+        2, 3 => {
+            // circular arrows
+            uiRect(app, x + 4, y + 2, 8, 2, color);
+            uiRect(app, x + 2, y + 4, 2, 4, color);
+            uiRect(app, x + 12, y + 8, 2, 4, color);
+            uiRect(app, x + 4, y + 12, 8, 2, color);
+            uiRect(app, x + 10, y + 1, 2, 3, color);
+            uiRect(app, x + 12, y + 3, 2, 2, color);
+            uiRect(app, x + 4, y + 11, 2, 3, color);
+            uiRect(app, x + 2, y + 9, 2, 2, color);
+        },
+        4 => {
+            // power
+            uiRect(app, x + 7, y + 1, 2, 7, color);
+            uiRect(app, x + 2, y + 4, 2, 7, color);
+            uiRect(app, x + 12, y + 4, 2, 7, color);
+            uiRect(app, x + 4, y + 11, 8, 2, color);
+        },
+        5 => {
+            // plus
+            uiRect(app, x + 2, y + 7, 12, 2, color);
+            uiRect(app, x + 7, y + 2, 2, 12, color);
+        },
+        6 => {
+            // network nodes
+            uiRect(app, x + 1, y + 2, 4, 4, color);
+            uiRect(app, x + 11, y + 2, 4, 4, color);
+            uiRect(app, x + 6, y + 11, 4, 4, color);
+            uiRect(app, x + 4, y + 5, 3, 1, color);
+            uiRect(app, x + 9, y + 5, 3, 1, color);
+            uiRect(app, x + 7, y + 7, 2, 4, color);
+        },
+        7 => {
+            // terminal window
+            uiRect(app, x + 1, y + 2, 14, 1, color);
+            uiRect(app, x + 1, y + 13, 14, 1, color);
+            uiRect(app, x + 1, y + 2, 1, 12, color);
+            uiRect(app, x + 14, y + 2, 1, 12, color);
+            uiRect(app, x + 3, y + 5, 2, 2, color);
+            uiRect(app, x + 4, y + 6, 2, 2, color);
+            uiRect(app, x + 3, y + 8, 2, 2, color);
+            uiRect(app, x + 8, y + 9, 4, 2, color);
+        },
+        8 => {
+            // folder
+            uiRect(app, x + 2, y + 3, 6, 2, color);
+            uiRect(app, x + 1, y + 5, 14, 9, color);
+        },
+        else => {},
+    }
 }
 
 fn handleSidebarButton(app: *App, idx: usize) void {
@@ -1211,46 +1356,61 @@ fn drawSidebarCommon(app: *App) void {
         uiRect(app, sx, seg_y, seg_w, 8, col);
     }
 
+    const lay = sidebarLayout(app);
+    drawSidebarSection(app, tx, lay.vm_head_y, sw - 2 * pad, "虚拟机");
+    drawSidebarSection(app, tx, lay.sys_head_y, sw - 2 * pad, "系统");
+    drawSidebarSection(app, tx, lay.tools_head_y, sw - 2 * pad, "工具");
+
     // action buttons
     for (0..9) |i| {
-        const r = sidebarButtonRect(app, i);
+        const r = lay.rects[i];
         const hover = pointerInRect(r, app.ptr_x, app.ptr_y);
-        const fill_col: u32 = switch (i) {
-            0 => if (hover) 0xFF16A34A else 0xFF14532D,
-            1 => if (hover) 0xFFEA580C else 0xFF7C2D12,
-            2 => if (hover) 0xFF2563EB else 0xFF1E3A8A,
-            3 => if (hover) 0xFFD97706 else 0xFF78350F,
-            4 => if (hover) 0xFFDC2626 else 0xFF7F1D1D,
-            5 => if (hover) 0xFF0EA5E9 else 0xFF0C4A6E,
-            6 => if (hover) 0xFF8B5CF6 else 0xFF4C1D95,
-            7 => if (hover) 0xFF10B981 else 0xFF064E3B,
-            8 => if (hover) 0xFFF59E0B else 0xFF78350F,
-            else => 0xFF334155,
-        };
-        const border_col: u32 = switch (i) {
-            0 => 0xFF4ADE80,
-            1 => 0xFFFB923C,
-            2 => 0xFF60A5FA,
-            3 => 0xFFFBBF24,
-            4 => 0xFFF87171,
-            5 => 0xFF38BDF8,
-            6 => 0xFFA78BFA,
-            7 => 0xFF34D399,
-            8 => 0xFFFBBF24,
-            else => 0xFF94A3B8,
-        };
-        uiRect(app, r.x + 3, r.y + 4, r.w, r.h, 0xFF070A10);
-        uiRect(app, r.x, r.y, r.w, r.h, fill_col);
-        uiRect(app, r.x, r.y, 4, r.h, border_col);
-        uiStroke(app, r, if (hover) 2 else 1, if (hover) border_col else 0xFF2A3648);
+        const accent = sidebarButtonAccent(i);
+        const primary = i == 5;
+        const fill_col: u32 = if (primary)
+            (if (hover) 0xFF3B82F6 else 0xFF2563EB)
+        else
+            (if (hover) 0xFF243247 else 0xFF1B2432);
+        const border_col: u32 = if (primary)
+            0xFF60A5FA
+        else if (hover)
+            accent
+        else
+            0xFF2A3648;
+        const rad: u32 = @max(0, @min(8, r.h / 5));
+        uiRoundRect(app, r.x, r.y, r.w, r.h, rad, border_col);
+        if (r.w > 2 and r.h > 2) {
+            uiRoundRect(app, r.x + 1, r.y + 1, r.w - 2, r.h - 2, if (rad > 0) rad - 1 else 0, fill_col);
+        }
+        if (!primary) {
+            const pill_h: u32 = if (r.h > 20) r.h - 20 else 2;
+            const pill_y: u32 = r.y + (r.h - pill_h) / 2;
+            uiRoundRect(app, r.x + 5, pill_y, 3, pill_h, 1, accent);
+        }
+        const compact = r.w < 96;
+        const icon_x: u32 = r.x + (if (compact) @as(u32, 8) else 14);
+        const icon_y: u32 = r.y + (if (r.h > 16) (r.h - 16) / 2 else 0);
+        const icon_col: u32 = if (primary) 0xFFFFFFFF else accent;
+        drawSidebarIcon(app, i, icon_x, icon_y, icon_col);
         const lbl = sidebarButtonLabel(i);
-        uiText(app, r.x + 18, r.y + (if (r.h > 18) (r.h - 18) / 2 else 0), lbl, 0xFFFFFFFF, 2);
-        // small right-side status dot for power/batch actions
-        if (i < 5) uiRect(app, r.x + r.w - 16, r.y + (if (r.h > 8) (r.h - 8) / 2 else 0), 8, 8, border_col);
+        const t_gap: u32 = if (compact) 5 else 8;
+        const text_x = icon_x + 16 + t_gap;
+        const right_pad: u32 = if (compact) 4 else 8;
+        const used = (text_x - r.x) + right_pad;
+        const avail: u32 = if (r.w > used) r.w - used else 0;
+        var tscale: u32 = 2;
+        if (textWidth(lbl, 2) > avail) tscale = 1;
+        const shown = fitTextPrefix(lbl, avail, tscale);
+        const text_y: u32 = r.y + (if (tscale == 2)
+            (if (r.h > 18) (r.h - 18) / 2 else 0)
+        else
+            (if (r.h > 14) (r.h - 14) / 2 else 0));
+        const text_col: u32 = if (primary or hover) 0xFFFFFFFF else 0xFFE5E7EB;
+        uiText(app, text_x, text_y, shown, text_col, tscale);
     }
 
     // events panel below buttons
-    const ev_y = sidebarButtonRect(app, 8).y + sidebarButtonRect(app, 8).h + 10;
+    const ev_y = lay.bottom + 10;
     const ev_h = if (app.ch > 60 and app.ch - 44 > ev_y) app.ch - 44 - ev_y else 0;
     if (ev_h >= 40) {
         uiRect(app, x0 + 8, ev_y, sw - 16, ev_h, 0xFF151B27);
@@ -2101,9 +2261,21 @@ fn onUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32, stride: u3
         _ = c.memcpy(vm.pixels.? + dst_off, data + src_off, cw * bpp);
     }
     vm.update_count += 1;
+    noteFrameUpdate(vm);
     vm.dirty = true;
     vm.gpu_dirty = true;
     dirtyUnion(vm, @intCast(x0), @intCast(y0), @intCast(x1), @intCast(y1));
+}
+
+fn noteFrameUpdate(vm: *Slot) void {
+    const t = nowMs();
+    if (vm.cursor_park_seen and vm.cursor_on and vm.last_upd_ms != 0 and t - vm.last_upd_ms < 250) {
+        // Framebuffer keeps updating while a nonzero hw cursor event is
+        // pending: DWM owns the real (software) cursor, hide the hw sprite.
+        vm.cursor_soft = true;
+    }
+    vm.prev_upd_ms = vm.last_upd_ms;
+    vm.last_upd_ms = t;
 }
 
 fn dirtyUnion(vm: *Slot, x0: u32, y0: u32, x1: u32, y1: u32) void {
@@ -2158,6 +2330,7 @@ fn onDmabufUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32) call
     if (!vm.dmabuf or width <= 0 or height <= 0) return;
     if (x < 0 or y < 0) return;
     vm.update_count += 1;
+    noteFrameUpdate(vm);
     vm.dirty = true;
 }
 
@@ -2174,10 +2347,26 @@ fn onMouseSet(ud: ?*anyopaque, x: i32, y: i32, on: i32) callconv(.c) void {
     // Visible=FALSE flag and park the hardware sprite at (0,0) with
     // resource_id != 0.  Windows then composites a software cursor into the
     // primary surface (e.g. DWM desktop), leaving a stationary duplicate at
-    // the top-left corner.  Treat (0,0) with on=1 as hidden so the guest's
-    // framebuffer cursor is the only pointer; real hardware-cursor moves to
-    // any other coordinate remain unaffected.
-    const vis = on != 0 and !(x == 0 and y == 0);
+    // the top-left corner.  Treat (0,0) with on=1 as hidden and remember
+    // that this guest uses a framebuffer software cursor: later non-(0,0)
+    // MouseSet events (triggered e.g. by the Windows busy cursor during USB
+    // hotplug or pointer-shape changes) must not re-enable the redundant
+    // hardware sprite, otherwise both pointers jump around.
+    const parked = x == 0 and y == 0 and on != 0;
+    if (parked) vm.cursor_park_seen = true;
+    if (on != 0 and !parked and vm.cursor_park_seen) {
+        // This driver parks its hw sprite at (0,0) when the desktop DWM
+        // composites a software cursor.  A non-zero MouseSet while the guest
+        // framebuffer is actively updating is a transient busy/shape cursor;
+        // keep the hw sprite suppressed so the software cursor is the only
+        // pointer.  On a static framebuffer (lock/login screen) the hw cursor
+        // is the real pointer, so allow it again.
+        const t = nowMs();
+        const recent1 = vm.last_upd_ms != 0 and t - vm.last_upd_ms < 400;
+        const recent2 = vm.prev_upd_ms != 0 and t - vm.prev_upd_ms < 400;
+        vm.cursor_soft = recent1 and recent2;
+    }
+    const vis = on != 0 and !parked and !vm.cursor_soft;
     if (x != vm.cursor_x or y != vm.cursor_y or vis != vm.cursor_on) vm.cursor_moved = true;
     vm.cursor_x = x;
     vm.cursor_y = y;
@@ -2610,6 +2799,20 @@ fn focusCycle(app: *App, delta: i32) void {
     focusSlot(app, @intCast(f), "cycle");
 }
 
+fn forceCursorRefresh(app: *App) void {
+    std.debug.print("ui: force cursor refresh (grid)\n", .{});
+    for (0..app.count) |i| {
+        const vm = &app.vms[i];
+        vm.cursor_soft = false;
+        vm.cursor_park_seen = false;
+        vm.last_upd_ms = 0;
+        vm.prev_upd_ms = 0;
+        vm.cursor_moved = true;
+        vm.dirty = true;
+    }
+    app.need_redraw = true;
+}
+
 fn setFullscreen(app: *App, on: bool) void {
     if (on) {
         if (!app.layout_focus) {
@@ -2620,11 +2823,17 @@ fn setFullscreen(app: *App, on: bool) void {
         }
         // The pointer stays where it is (absolute mode: the guest cursor follows
         // it 1:1 across the whole screen); only the host arrow is hidden.
-    } else if (app.layout_focus) {
-        app.ptr_x = app.fs_saved_x;
-        app.ptr_y = app.fs_saved_y;
-        app.layout_focus = false;
-        std.debug.print("ui: mouse released (grid), pointer=({d},{d})\n", .{ app.ptr_x, app.ptr_y });
+    } else {
+        if (app.layout_focus) {
+            app.ptr_x = app.fs_saved_x;
+            app.ptr_y = app.fs_saved_y;
+            app.layout_focus = false;
+            std.debug.print("ui: mouse released (grid), pointer=({d},{d})\n", .{ app.ptr_x, app.ptr_y });
+        }
+        // Returning to the 3x3 main screen always refreshes cursor overlay and
+        // per-VM cursor state; if a stale/duplicate pointer ever appears, Host+0
+        // or Esc toggling back to grid clears it.
+        forceCursorRefresh(app);
     }
 }
 
@@ -2885,7 +3094,7 @@ fn pollInputs(app: *App) void {
                 // 60-120 Hz UI redraws while the mouse is moving.
                 const mouse_ev = etype == c.EV_REL or etype == c.EV_ABS or etype == c.EV_SYN or
                     (etype == c.EV_KEY and code >= c.BTN_MISC);
-                const hidden_pointer = app.layout_focus and app.modal == .none and !app.menu_open;
+                const hidden_pointer = app.layout_focus and app.modal == .none and !app.menu_open and !displayOverlayCursorActive(app);
                 if (!(hidden_pointer and mouse_ev)) app.need_redraw = true;
                 handleEvent(app, etype, code, value);
             }
@@ -2971,6 +3180,10 @@ fn disconnectSlot(app: *App, idx: usize) void {
     slot.cursor_upload = false;
     slot.cursor_defined = false;
     slot.cursor_on = false;
+    slot.cursor_soft = false;
+    slot.cursor_park_seen = false;
+    slot.last_upd_ms = 0;
+    slot.prev_upd_ms = 0;
     if (slot.cursor_data) |p| c.free(@ptrCast(p));
     slot.cursor_data = null;
     releaseDmabuf(slot);
@@ -2982,6 +3195,7 @@ fn resetSlot(app: *App, idx: usize) void {
     app.vms[idx].name = null;
     app.vms[idx].state = .unknown;
     app.vms[idx].bus_path = null;
+    app.vms[idx].overlay_cursor = false;
     app.vms[idx].index = @intCast(idx);
 }
 
@@ -3311,6 +3525,7 @@ const GuestCursor = struct { idx: usize, tex: c_int, x: f32, y: f32, w: f32, h: 
 fn guestCursorFor(app: *App, idx: usize) ?GuestCursor {
     if (idx >= app.count) return null;
     const vm = &app.vms[idx];
+    if (vm.cursor_soft or vm.overlay_cursor) return null;
     if (!vm.cursor_defined or !vm.cursor_on or vm.cursor_w == 0 or vm.cursor_h == 0) return null;
     if (app.gpu and vm.cursor_tex == 0) return null;
     if (!vm.has_frame or vm.width == 0 or vm.height == 0) return null;
@@ -3358,7 +3573,7 @@ fn drawCursorGpu(app: *App) void {
         if (gc.tex > 0) c.zgpu_draw_texture_bgra_alpha_transform(gc.tex, gc.x, gc.y, gc.w, gc.h, @intFromBool(gc.flip_x), @intFromBool(gc.flip_y));
         return;
     }
-    if (app.layout_focus and app.modal == .none and !app.menu_open) {
+    if (app.layout_focus and app.modal == .none and !app.menu_open and !displayOverlayCursorActive(app)) {
         // fullscreen: the pointer is captured by the guest; never show a second
         // (host) arrow on top of the guest's own cursor
         return;
@@ -6197,6 +6412,29 @@ fn fileRowAt(app: *const App, x: i32, y: i32) ?usize {
 
 fn uiRect(app: *App, x: u32, y: u32, w: u32, h: u32, color: u32) void {
     if (app.gpu) gpuRect(app, x, y, w, h, color) else fillRect(app.canvas, app.cw, x, y, w, h, color);
+}
+
+fn uiRoundRect(app: *App, x: u32, y: u32, w: u32, h: u32, r_in: u32, color: u32) void {
+    if (w == 0 or h == 0) return;
+    const rad = @min(r_in, @min(w / 2, h / 2));
+    if (rad == 0) {
+        uiRect(app, x, y, w, h, color);
+        return;
+    }
+    uiRect(app, x, y + rad, w, h - 2 * rad, color);
+    uiRect(app, x + rad, y, w - 2 * rad, rad, color);
+    uiRect(app, x + rad, y + h - rad, w - 2 * rad, rad, color);
+    const rf: f32 = @floatFromInt(rad);
+    var row: u32 = 0;
+    while (row < rad) : (row += 1) {
+        const dy: f32 = rf - 0.5 - @as(f32, @floatFromInt(row));
+        const dx: f32 = @sqrt(@max(0.0, rf * rf - dy * dy));
+        const inset: u32 = @intFromFloat(@ceil(rf - dx));
+        if (inset < rad) {
+            uiRect(app, x + inset, y + row, w - 2 * inset, 1, color);
+            uiRect(app, x + inset, y + h - 1 - row, w - 2 * inset, 1, color);
+        }
+    }
 }
 
 fn uiText(app: *App, x: u32, y: u32, text: []const u8, color: u32, scale: u32) void {
