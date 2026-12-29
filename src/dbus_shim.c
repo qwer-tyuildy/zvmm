@@ -1433,6 +1433,7 @@ int zvmm_usb_host_scan(const char *buses_csv, char *out, size_t cap)
     while ((de = readdir(d))) {
         const char *nm = de->d_name;
         if (nm[0] == '.' || strncmp(nm, "usb", 3) == 0) continue;
+        if (strchr(nm, ':')) continue; /* skip interface entries */
         const char *dash = strchr(nm, '-');
         if (!dash || dash == nm) continue;
         unsigned bus = 0;
@@ -1445,10 +1446,13 @@ int zvmm_usb_host_scan(const char *buses_csv, char *out, size_t cap)
         int wanted = 0;
         for (int i = 0; i < nb; i++) if (buses[i] == bus) { wanted = 1; break; }
         if (!wanted) continue;
-        char path[256], num[32];
+        char path[256], num[32], cls[16];
         snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/devnum", nm);
         net_read_file(path, num, sizeof(num));
         if (!num[0]) continue;
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/bDeviceClass", nm);
+        net_read_file(path, cls, sizeof(cls));
+        if (strcmp(cls, "09") == 0) continue; /* external hub: pass its children instead */
         net_append(out, cap, &used, "USBHOST bus=%u addr=%s port=%s\n", bus, num, dash + 1);
         count++;
     }

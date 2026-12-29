@@ -10,6 +10,7 @@ const config = @import("config.zig");
 
 const MAX_CLIENTS: usize = 16;
 const MAX_ARGS: usize = 96;
+const MAX_USB_DEVS: usize = 16;
 
 const VmState = enum { stopped, starting, running, stopping, crashed };
 
@@ -23,6 +24,14 @@ fn stateName(s: VmState) []const u8 {
     };
 }
 
+const UsbAttached = struct {
+    key_buf: [64]u8 = undefined,
+    key_len: u8 = 0,
+    addr: u32 = 0,
+    id_buf: [24]u8 = undefined,
+    id_len: u8 = 0,
+};
+
 const VmRt = struct {
     cfg: config.VmConfig,
     name: [:0]const u8,
@@ -35,6 +44,9 @@ const VmRt = struct {
     fs_pids: [config.MAX_SHARES + 1]c.pid_t = @splat(0),
     ctl_fd: c_int = -1,
     last_used_ms: i64 = 0,
+    usb_devs: [MAX_USB_DEVS]UsbAttached = @splat(.{}),
+    usb_count: usize = 0,
+    last_usb_scan_ms: i64 = 0,
 };
 
 const Client = struct {
@@ -66,6 +78,7 @@ const Vmm = struct {
 };
 
 var g_stop_requested: bool = false;
+var g_usb_seq: u32 = 0;
 
 fn onSignal(sig: c_int) callconv(.c) void {
     _ = sig;
@@ -248,6 +261,176 @@ fn qmpDrain(vm: *VmRt) void {
         const rest = vm.qmp_len - (nl + 1);
         if (rest > 0) std.mem.copyForwards(u8, vm.qmp_acc[0..rest], vm.qmp_acc[nl + 1 .. vm.qmp_len]);
         vm.qmp_len = rest;
+    }
+}
+
+// ---------- USB hotplug ----------
+
+fn usbParseLine(line: []const u8, bus_s: *[]const u8, addr: *u32, port_s: *[]const u8) bool {
+    var b: []const u8 = "";
+    var a: []const u8 = "";
+    var p: []const u8 = "";
+    var tok = std.mem.tokenizeAny(u8, line, " \t");
+    while (tok.next()) |t| {
+        if (std.mem.startsWith(u8, t, "bus=")) b = t[4..]
+        else if (std.mem.startsWith(u8, t, "addr=")) a = t[5..]
+        else if (std.mem.startsWith(u8, t, "port=")) p = t[5..];
+    }
+    if (b.len == 0 or a.len == 0 or p.len == 0) return false;
+    const av = std.fmt.parseInt(u32, a, 10) catch return false;
+    bus_s.* = b;
+    addr.* = av;
+    port_s.* = p;
+    return true;
+}
+
+fn usbMakeKey(buf: *[64]u8, bus_s: []const u8, port_s: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf[0..], "{s}/{s}", .{ bus_s, port_s }) catch null;
+}
+
+fn usbFind(vm: *VmRt, key: []const u8) ?usize {
+    for (0..vm.usb_count) |i| {
+        const e = &vm.usb_devs[i];
+        if (std.mem.eql(u8, e.key_buf[0..e.key_len], key)) return i;
+    }
+    return null;
+}
+
+fn usbRemove(vm: *VmRt, idx: usize) void {
+    const last = vm.usb_count - 1;
+    if (idx != last) vm.usb_devs[idx] = vm.usb_devs[last];
+    vm.usb_count = last;
+}
+
+fn usbRecord(vm: *VmRt, key: []const u8, addr: u32) ?[]const u8 {
+    if (vm.usb_count >= MAX_USB_DEVS) return null;
+    const e = &vm.usb_devs[vm.usb_count];
+    const kl = @min(key.len, e.key_buf.len);
+    @memcpy(e.key_buf[0..kl], key[0..kl]);
+    e.key_len = @intCast(kl);
+    e.addr = addr;
+    g_usb_seq +%= 1;
+    if (g_usb_seq == 0) g_usb_seq = 1;
+    const id = std.fmt.bufPrint(e.id_buf[0..], "zvusb_{d}", .{g_usb_seq}) catch return null;
+    e.id_len = @intCast(id.len);
+    vm.usb_count += 1;
+    return e.id_buf[0..e.id_len];
+}
+
+fn usbScanOnBus(text: []const u8, key: []const u8) bool {
+    var lit = std.mem.splitScalar(u8, text, '\n');
+    while (lit.next()) |line| {
+        if (line.len == 0) continue;
+        var bs: []const u8 = "";
+        var addr: u32 = 0;
+        var ps: []const u8 = "";
+        if (!usbParseLine(line, &bs, &addr, &ps)) continue;
+        var kb: [64]u8 = undefined;
+        const k = usbMakeKey(&kb, bs, ps) orelse continue;
+        if (std.mem.eql(u8, k, key)) return true;
+    }
+    return false;
+}
+
+fn qmpUsbDel(vm: *VmRt, id: []const u8) void {
+    var cmdbuf: [256]u8 = undefined;
+    const cmd = std.fmt.bufPrint(&cmdbuf, "{{\"execute\":\"device_del\",\"arguments\":{{\"id\":\"{s}\"}}}}", .{id}) catch return;
+    var resp: [2048]u8 = undefined;
+    if (qmpCall(vm, cmd, &resp, 1000)) |r| {
+        if (std.mem.indexOf(u8, r, "\"error\"") != null) {
+            std.debug.print("[vmm] {s}: usb del {s} failed: {s}\n", .{ vm.cfg.name, id, r });
+        }
+    } else {
+        std.debug.print("[vmm] {s}: usb del {s} timeout\n", .{ vm.cfg.name, id });
+    }
+}
+
+fn qmpUsbAdd(vm: *VmRt, id: []const u8, bus: u32, addr: u32) bool {
+    // Use hostdevice instead of hostbus/hostaddr: a running QEMU's libusb
+    // device cache can stay stale after a device re-enumerates on the same
+    // port, while opening /dev/bus/usb/BBB/DDD directly always sees the new
+    // device.
+    var pathbuf: [48]u8 = undefined;
+    const node = std.fmt.bufPrint(&pathbuf, "/dev/bus/usb/{d:0>3}/{d:0>3}", .{ bus, addr }) catch return false;
+    var cmdbuf: [512]u8 = undefined;
+    const cmd = std.fmt.bufPrint(&cmdbuf, "{{\"execute\":\"device_add\",\"arguments\":{{\"driver\":\"usb-host\",\"id\":\"{s}\",\"bus\":\"xhci0.0\",\"hostdevice\":\"{s}\"}}}}", .{ id, node }) catch return false;
+    var resp: [2048]u8 = undefined;
+    const r = qmpCall(vm, cmd, &resp, 2000) orelse {
+        std.debug.print("[vmm] {s}: usb add {s} timeout\n", .{ vm.cfg.name, id });
+        return false;
+    };
+    if (std.mem.indexOf(u8, r, "\"error\"") != null) {
+        std.debug.print("[vmm] {s}: usb add {s} failed: {s}\n", .{ vm.cfg.name, id, r });
+        return false;
+    }
+    return true;
+}
+
+fn usbHotplugTick(vmm: *Vmm) void {
+    const now = nowMs();
+    for (0..vmm.vm_count) |vi| {
+        const vm = &vmm.vms[vi];
+        if (vm.state != .running or vm.qmp_fd < 0) continue;
+        const raw = vm.cfg.usb_buses orelse continue;
+        const buses = std.mem.trim(u8, raw, " \t");
+        if (buses.len == 0 or buses.len >= 63) continue;
+        if (now - vm.last_usb_scan_ms < 500) continue;
+        vm.last_usb_scan_ms = now;
+        var bz: [64]u8 = @splat(0);
+        @memcpy(bz[0..buses.len], buses);
+        var ubuf: [2048]u8 = @splat(0);
+        const n = c.zvmm_usb_host_scan(@ptrCast(&bz), @ptrCast(&ubuf), ubuf.len);
+        if (n < 0) continue;
+        const ulen = std.mem.indexOfScalar(u8, ubuf[0..], 0) orelse ubuf.len;
+        const text = ubuf[0..ulen];
+
+        // remove unplugged devices
+        var idx: usize = 0;
+        while (idx < vm.usb_count) {
+            const e = &vm.usb_devs[idx];
+            var keybuf: [64]u8 = undefined;
+            const klen: usize = e.key_len;
+            @memcpy(keybuf[0..klen], e.key_buf[0..klen]);
+            if (!usbScanOnBus(text, keybuf[0..klen])) {
+                var idbuf: [24]u8 = undefined;
+                const ilen: usize = e.id_len;
+                @memcpy(idbuf[0..ilen], e.id_buf[0..ilen]);
+                std.debug.print("[vmm] {s}: usb unplug {s}\n", .{ vm.cfg.name, keybuf[0..klen] });
+                qmpUsbDel(vm, idbuf[0..ilen]);
+                usbRemove(vm, idx);
+                continue;
+            }
+            idx += 1;
+        }
+
+        // add newly inserted devices (or replace a device on the same port)
+        var lit = std.mem.splitScalar(u8, text, '\n');
+        while (lit.next()) |line| {
+            if (line.len == 0) continue;
+            var bs: []const u8 = "";
+            var addr: u32 = 0;
+            var ps: []const u8 = "";
+            if (!usbParseLine(line, &bs, &addr, &ps)) continue;
+            const bus_num = std.fmt.parseInt(u32, bs, 10) catch continue;
+            var kb: [64]u8 = undefined;
+            const key = usbMakeKey(&kb, bs, ps) orelse continue;
+            if (usbFind(vm, key)) |ei| {
+                if (vm.usb_devs[ei].addr == addr) continue;
+                var idbuf: [24]u8 = undefined;
+                const ilen: usize = vm.usb_devs[ei].id_len;
+                @memcpy(idbuf[0..ilen], vm.usb_devs[ei].id_buf[0..ilen]);
+                std.debug.print("[vmm] {s}: usb replace {s}\n", .{ vm.cfg.name, key });
+                qmpUsbDel(vm, idbuf[0..ilen]);
+                usbRemove(vm, ei);
+            }
+            if (vm.usb_count >= MAX_USB_DEVS) continue;
+            const id = usbRecord(vm, key, addr) orelse continue;
+            if (qmpUsbAdd(vm, id, bus_num, addr)) {
+                std.debug.print("[vmm] {s}: usb hotplug {s} bus={d} addr={d}\n", .{ vm.cfg.name, key, bus_num, addr });
+            } else {
+                vm.usb_count -= 1;
+            }
+        }
     }
 }
 
@@ -479,6 +662,8 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
     }
 
     setState(vmm, idx, .starting);
+    vm.usb_count = 0;
+    vm.last_usb_scan_ms = 0;
     std.debug.print("[vmm] start {s}\n", .{vm.cfg.name});
     if (vm.cfg.network == .tap) {
         const tap_clean = tapName(vmm.arena, vm.cfg.name);
@@ -617,37 +802,6 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
     addArgS(vmm.arena, &argv, &argc, "-device");
     addArgS(vmm.arena, &argv, &argc, "usb-tablet");
 
-    // Optional host USB devices mapped by bus CSV (e.g. "7,8") via QEMU usb-host.
-    if (vm.cfg.usb_buses) |buses_raw| {
-        const buses = std.mem.trim(u8, buses_raw, " \t");
-        if (buses.len > 0) {
-            const bz = std.fmt.allocPrintSentinel(vmm.arena, "{s}", .{buses}, 0) catch "";
-            var ubuf: [2048]u8 = @splat(0);
-            const n = c.zvmm_usb_host_scan(bz.ptr, @ptrCast(&ubuf), ubuf.len);
-            if (n > 0) {
-                const ulen = std.mem.indexOfScalar(u8, ubuf[0..], 0) orelse ubuf.len;
-                var lit = std.mem.splitScalar(u8, ubuf[0..ulen], '\n');
-                while (lit.next()) |line| {
-                    if (line.len == 0) continue;
-                    var bus_s: []const u8 = "";
-                    var addr_s: []const u8 = "";
-                    var tok = std.mem.tokenizeAny(u8, line, " \t");
-                    while (tok.next()) |t| {
-                        if (std.mem.startsWith(u8, t, "bus=")) bus_s = t[4..]
-                        else if (std.mem.startsWith(u8, t, "addr=")) addr_s = t[5..];
-                    }
-                    if (bus_s.len > 0 and addr_s.len > 0) {
-                        addArgS(vmm.arena, &argv, &argc, "-device");
-                        addArgFmt(vmm, &argv, &argc, "usb-host,hostbus={s},hostaddr={s}", .{ bus_s, addr_s });
-                        std.debug.print("[vmm] {s}: usb-host bus={s} addr={s}\n", .{ vm.cfg.name, bus_s, addr_s });
-                    }
-                }
-            } else if (n < 0) {
-                std.debug.print("[vmm] {s}: invalid usb_buses '{s}'\n", .{ vm.cfg.name, buses });
-            }
-        }
-    }
-
     // Optional host ALSA sound card mapped to guest as Intel HDA duplex codec.
     if (vm.cfg.audio) |audio_raw| {
         const a = std.mem.trim(u8, audio_raw, " \t");
@@ -772,6 +926,44 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
         addArgFmt(vmm, &argv, &argc, "socket,id=fs{d},path={s}", .{ si, share_socks[si].? });
         addArgS(vmm.arena, &argv, &argc, "-device");
         addArgFmt(vmm, &argv, &argc, "vhost-user-fs-pci,chardev=fs{d},tag={s}", .{ si, spec.tag });
+    }
+
+    // Optional host USB devices mapped by bus CSV (e.g. "7,8").
+    // Use a dedicated xHCI controller placed after all existing PCI devices so
+    // their PCI addresses (and Windows NIC identity) stay unchanged.  The
+    // controller is present even when no device is attached yet, allowing
+    // usbHotplugTick() to add/remove usb-host devices via QMP at runtime.
+    if (vm.cfg.usb_buses) |buses_raw| {
+        const buses = std.mem.trim(u8, buses_raw, " \t");
+        if (buses.len > 0 and buses.len < 63) {
+            var bz: [64]u8 = @splat(0);
+            @memcpy(bz[0..buses.len], buses);
+            var ubuf: [2048]u8 = @splat(0);
+            const n = c.zvmm_usb_host_scan(@ptrCast(&bz), @ptrCast(&ubuf), ubuf.len);
+            if (n >= 0) {
+                addArgS(vmm.arena, &argv, &argc, "-device");
+                addArgS(vmm.arena, &argv, &argc, "qemu-xhci,id=xhci0");
+                if (n > 0) {
+                    const ulen = std.mem.indexOfScalar(u8, ubuf[0..], 0) orelse ubuf.len;
+                    var lit = std.mem.splitScalar(u8, ubuf[0..ulen], '\n');
+                    while (lit.next()) |line| {
+                        if (line.len == 0) continue;
+                        var bus_s: []const u8 = "";
+                        var port_s: []const u8 = "";
+                        var addr: u32 = 0;
+                        if (!usbParseLine(line, &bus_s, &addr, &port_s)) continue;
+                        var kb: [64]u8 = undefined;
+                        const key = usbMakeKey(&kb, bus_s, port_s) orelse continue;
+                        const id = usbRecord(vm, key, addr) orelse continue;
+                        addArgS(vmm.arena, &argv, &argc, "-device");
+                        addArgFmt(vmm, &argv, &argc, "usb-host,id={s},bus=xhci0.0,hostbus={s},hostaddr={d}", .{ id, bus_s, addr });
+                        std.debug.print("[vmm] {s}: usb-host {s} bus={s} addr={d}\n", .{ vm.cfg.name, key, bus_s, addr });
+                    }
+                }
+            } else {
+                std.debug.print("[vmm] {s}: invalid usb_buses '{s}'\n", .{ vm.cfg.name, buses });
+            }
+        }
     }
 
     for (0..vm.cfg.extra_arg_count) |ai| {
@@ -1421,6 +1613,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         reapChildren(vmm);
+        usbHotplugTick(vmm);
         const now = nowMs();
         if (now - vmm.last_reload_check_ms >= 250) {
             vmm.last_reload_check_ms = now;

@@ -226,8 +226,9 @@ guest 内可按发行版使用 `mount -t virtiofs share /mnt/share` 或 9p/virti
 
 ### USB 与音频直通
 
-- USB：配置 `usb_buses = "7,8"` 后，VMM 扫描对应宿主 USB 总线上的设备，以 QEMU
-  `usb-host` 挂给该虚拟机；热插拔新设备后需重启该 VM 重新扫描。
+- USB：配置 `usb_buses = "7,8"` 后，VMM 通过独立的 QEMU xHCI 控制器连接对应宿主
+  USB 总线上的设备（`usb-host`），支持运行时热插拔：插入 U 盘/移动硬盘会自动出现在
+  虚拟机中，拔出时自动移除，无需重启 VM。
 - 音频：配置 `audio = "plughw:0,0"`（或指定 ALSA 设备）后，宿主声卡映射为 guest
   Intel HDA 双向声卡。
 
@@ -326,4 +327,3 @@ curl -X POST --data-binary 'cat /out/uki-slot.txt' 'http://<主机IP>:1234/exec?
 ### 主界面：3×3 网格、VM 卡片监控与侧边栏
 
 ![主界面](docs/v35_real_ui.png)
-

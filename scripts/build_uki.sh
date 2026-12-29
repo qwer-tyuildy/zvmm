@@ -57,7 +57,7 @@ cp /usr/bin/qemu-img "$R/usr/bin/qemu-img"
 # up2k file server (prebuilt static Zig binary); serves ZVMM_DATA/share as root
 # set UP2K_BIN to a prebuilt static up2k-server binary, or place it at cache/up2k-server
 UP2K_BIN="${UP2K_BIN:-$ROOT/cache/up2k-server}"
-[ -x "$UP2K_BIN" ] || { echo "missing up2k-server binary: $UP2K_BIN (set UP2K_BIN)" >&2; exit 1; }
+[ -x "$UP2K_BIN" ] || { echo "missing up2k-server binary: $UP2K_BIN" >&2; exit 1; }
 cp "$UP2K_BIN" "$R/usr/bin/up2k-server"
 chmod +x "$R/usr/bin/up2k-server"
 mkdir -p "$R/usr/sbin"
@@ -326,6 +326,10 @@ if ! /bin/busybox ip link show "$BR" >/dev/null 2>&1; then
     fi
     echo "bridge: created $BR"
 fi
+# Keep the bridge MAC stable across reboots.  Guests use this MAC as their
+# default-gateway MAC; Windows NLA creates a new network profile (and shows
+# the network discovery prompt) every boot if it changes.
+/bin/busybox ip link set dev "$BR" address 02:5a:00:00:00:01 2>/dev/null || true
 /bin/busybox ip link set dev "$BR" up 2>/dev/null || true
 CUR_ADDR=$(/bin/busybox ip -4 addr show dev "$BR" 2>/dev/null | /bin/busybox awk '/inet /{print $2; exit}')
 if [ "$CUR_ADDR" != "$ADDR" ]; then

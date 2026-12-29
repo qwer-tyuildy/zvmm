@@ -546,12 +546,25 @@ fn setPixel(buf: []u8, w: u32, h: u32, x: i32, y: i32, color: u32) void {
     buf[off + 3] = @intCast((color >> 24) & 0xFF);
 }
 
+fn gridHoverUsesGuestCompositedCursor(app: *App) bool {
+    if (app.layout_focus or app.modal != .none or app.menu_open) return false;
+    if (!guestCursorOnScreen(app, app.focused)) return false;
+    const vm = &app.vms[app.focused];
+    // VioGpuDod parks the hardware sprite at (0,0) while DWM composites a
+    // software cursor into the guest framebuffer.  In grid mode that cursor
+    // is already visible inside the tile, so drawing the host arrow too
+    // produces two pointers chasing each other.  Hide the host arrow while
+    // the pointer is forwarded over this VM tile.
+    return vm.cursor_defined;
+}
+
 fn drawCursor(app: *App) void {
     if (activeGuestCursor(app)) |gc| {
         drawGuestCursorCpu(app, gc);
         return;
     }
     if (app.layout_focus and app.modal == .none and !app.menu_open) return;
+    if (gridHoverUsesGuestCompositedCursor(app)) return;
     const s: i32 = 2;
     for (cursor_bitmap, 0..) |row, oy| {
         var ox: u32 = 0;
@@ -3350,6 +3363,7 @@ fn drawCursorGpu(app: *App) void {
         // (host) arrow on top of the guest's own cursor
         return;
     }
+    if (gridHoverUsesGuestCompositedCursor(app)) return;
     const s: i32 = 2;
     for (cursor_bitmap, 0..) |row, oy| {
         var ox: u32 = 0;
