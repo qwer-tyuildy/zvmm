@@ -157,6 +157,107 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    // Plugin management uses the separate zvmm-plugind Unix socket.
+    if (std.mem.eql(u8, args[i], "plugins") or std.mem.eql(u8, args[i], "plugin")) {
+        if (i + 1 >= args.len) {
+            errOut("usage: zvmmctl plugins <list|reload|run ID ACTION|enable ID|disable ID|logs ID>\n");
+            std.process.exit(2);
+        }
+        const sock_path = try std.fmt.allocPrint(arena, "{s}/plugin.sock", .{run_dir});
+        const pfd = connectUnix(arena, sock_path, 2000);
+        if (pfd < 0) {
+            errOut("zvmmctl: cannot connect to zvmm-plugind socket\n");
+            std.process.exit(1);
+        }
+        const sub = args[i + 1];
+        var req_buf: [512]u8 = undefined;
+        var req: []const u8 = "";
+        if (std.mem.eql(u8, sub, "list")) {
+            req = "list";
+        } else if (std.mem.eql(u8, sub, "reload")) {
+            req = "reload";
+        } else if (std.mem.eql(u8, sub, "run") and i + 3 < args.len) {
+            req = std.fmt.bufPrint(&req_buf, "run|{s}|{s}", .{ args[i + 2], args[i + 3] }) catch "";
+        } else if (std.mem.eql(u8, sub, "enable") and i + 2 < args.len) {
+            req = std.fmt.bufPrint(&req_buf, "enable|{s}", .{args[i + 2]}) catch "";
+        } else if (std.mem.eql(u8, sub, "disable") and i + 2 < args.len) {
+            req = std.fmt.bufPrint(&req_buf, "disable|{s}", .{args[i + 2]}) catch "";
+        } else if (std.mem.eql(u8, sub, "logs") and i + 2 < args.len) {
+            req = std.fmt.bufPrint(&req_buf, "logs|{s}", .{args[i + 2]}) catch "";
+        } else {
+            errOut("usage: zvmmctl plugins <list|reload|run ID ACTION|enable ID|disable ID|logs ID>\n");
+            std.process.exit(2);
+        }
+        if (!sendLine(pfd, req)) {
+            errOut("zvmmctl: plugin write failed\n");
+            std.process.exit(1);
+        }
+        var lr = LineReader{ .fd = pfd };
+        const head = lr.readLine(timeout_ms) orelse {
+            errOut("zvmmctl: timeout waiting for zvmm-plugind\n");
+            std.process.exit(1);
+        };
+        if (!std.mem.eql(u8, head, "ok")) {
+            if (lr.readLine(timeout_ms)) |ln| {
+                errOut(ln);
+                errOut("\n");
+            }
+            std.process.exit(1);
+        }
+        const is_plist = std.mem.eql(u8, sub, "list");
+        while (lr.readLine(timeout_ms)) |ln| {
+            if (is_plist) {
+                if (std.mem.eql(u8, ln, "END")) break;
+                if (std.mem.startsWith(u8, ln, "PLUGIN|")) {
+                    // Decode: PLUGIN|id|name|version|status|category|icon|buttons|desc|err
+                    var it = std.mem.splitScalar(u8, ln[7..], '|');
+                    const id = it.next() orelse "";
+                    const name = it.next() orelse "";
+                    const ver = it.next() orelse "";
+                    const status = it.next() orelse "";
+                    const cat = it.next() orelse "";
+                    const icon = it.next() orelse "";
+                    const btns = it.next() orelse "";
+                    const desc = it.next() orelse "";
+                    const errm = it.next() orelse "";
+                    out(id);
+                    out(" | ");
+                    out(name);
+                    out(" | v");
+                    out(ver);
+                    out(" | ");
+                    out(status);
+                    out(" | ");
+                    out(cat);
+                    out(" | ");
+                    out(icon);
+                    out(" | ");
+                    out(btns);
+                    if (desc.len > 0) {
+                        out(" | ");
+                        out(desc);
+                    }
+                    if (errm.len > 0) {
+                        out(" | ");
+                        out(errm);
+                    }
+                    out("\n");
+                }
+            } else {
+                // Strip one-line protocol prefix kind| (OUT|, ERR|, MSG|, PONG|).
+                if (std.mem.indexOfScalar(u8, ln, '|')) |bar| {
+                    out(ln[bar + 1 ..]);
+                } else {
+                    out(ln);
+                }
+                out("\n");
+                break;
+            }
+        }
+        _ = close(pfd);
+        return;
+    }
+
     var fd: c_int = -1;
     if (port_path) |pz| {
         fd = open(pz.ptr, O_RDWR);

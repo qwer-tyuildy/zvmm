@@ -1,6 +1,6 @@
 #!/bin/bash
 # Create Alpine cloud VM overlays and NoCloud seed ISOs for zvmm tests/demo.
-# Usage: make_alpine_vms.sh [run_dir] [count] [dhcp|tap]
+# Usage: ROOT_PASSWORD=... make_alpine_vms.sh [run_dir] [count] [dhcp|tap]
 #   tap = static IPs 10.99.0.11..19 (vm0..vm8), 10.99.0.20 (admin), gw 10.99.0.1
 # If <run_dir>/ssh/id_ed25519.pub exists, it is injected as root's
 # authorized_keys via cloud-init (useful for SSH tests over user/tap networks).
@@ -9,7 +9,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RUN_DIR="${1:-/tmp/zvmm}"
 COUNT="${2:-9}"
 NET_MODE="${3:-dhcp}"
-ROOT_PASSWORD="${ROOT_PASSWORD:-zvmmtest}"
+ROOT_PASSWORD="${ROOT_PASSWORD:-}"
+if [ -z "$ROOT_PASSWORD" ]; then echo "ROOT_PASSWORD environment variable is required" >&2; exit 2; fi
 BASE="$ROOT/images/alpine-3.25.1-x86_64-cloudinit-zvmm.qcow2"
 [ -f "$BASE" ] || "$ROOT/scripts/prepare_alpine_base.sh"
 command -v cloud-localds >/dev/null || { echo "missing cloud-localds (apt install cloud-image-utils)" >&2; exit 1; }
@@ -45,14 +46,21 @@ users:
 EOF
     fi
     cat >> "$TMP/user-data" <<'EOF_SHARE'
+write_files:
+  - path: /usr/local/sbin/zvmm-mount-shares.sh
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      modprobe virtiofs 2>/dev/null || true
+      mkdir -p /mnt/share /mnt/config
+      grep -q '^share /mnt/share virtiofs' /etc/fstab 2>/dev/null || echo 'share /mnt/share virtiofs defaults,nofail 0 0' >> /etc/fstab
+      grep -q '^config /mnt/config virtiofs' /etc/fstab 2>/dev/null || echo 'config /mnt/config virtiofs defaults,nofail 0 0' >> /etc/fstab
+      i=1; while [ $i -le 10 ]; do mount -t virtiofs share /mnt/share 2>/dev/null && break; sleep 1; i=$((i+1)); done
+      mount -t virtiofs config /mnt/config 2>/dev/null || true
+      echo hello from $(hostname) > /mnt/share/hello-$(hostname).txt 2>/dev/null || true
 runcmd:
-  - [ sh, -c, "modprobe virtiofs 2>/dev/null || true; mkdir -p /mnt/share; i=1; while [ $i -le 5 ]; do mount -t virtiofs share /mnt/share && break; sleep 1; i=$((i+1)); done; echo hello from $(hostname) > /mnt/share/hello-$(hostname).txt" ]
+  - [ sh, -c, "/usr/local/sbin/zvmm-mount-shares.sh" ]
 EOF_SHARE
-    if [ "$i" = "0" ] || [ "$i" = "1" ]; then
-        cat >> "$TMP/user-data" <<EOF2
-  - [ sh, -c, "mkdir -p /mnt/config; i=1; while [ \$i -le 5 ]; do mount -t virtiofs config /mnt/config && break; sleep 1; i=\$((i+1)); done; echo ready > /mnt/config/vm$i-ready" ]
-EOF2
-    fi
     cat > "$TMP/meta-data" <<EOF
 instance-id: zvmm-alpine-vm$i-0001
 local-hostname: alpine-vm$i

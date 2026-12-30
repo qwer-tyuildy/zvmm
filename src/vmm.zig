@@ -798,9 +798,9 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
         argc += 1;
     }
 
+    // Keep the legacy UHCI controller (and its PCI slot) for compatibility;
+    // the pointer tablet is attached to the high-speed xHCI controller below.
     addArgS(vmm.arena, &argv, &argc, "-usb");
-    addArgS(vmm.arena, &argv, &argc, "-device");
-    addArgS(vmm.arena, &argv, &argc, "usb-tablet");
 
     // Optional host ALSA sound card mapped to guest as Intel HDA duplex codec.
     if (vm.cfg.audio) |audio_raw| {
@@ -928,11 +928,19 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
         addArgFmt(vmm, &argv, &argc, "vhost-user-fs-pci,chardev=fs{d},tag={s}", .{ si, spec.tag });
     }
 
+    // Dedicated high-speed xHCI controller placed after all existing PCI
+    // devices so their PCI addresses (and Windows NIC identity) stay
+    // unchanged.  usb-tablet uses its high-speed descriptor here (1ms HID
+    // polling interval instead of 10ms on legacy full-speed UHCI); the same
+    // controller also hosts runtime USB passthrough devices.
+    addArgS(vmm.arena, &argv, &argc, "-device");
+    addArgS(vmm.arena, &argv, &argc, "qemu-xhci,id=xhci0");
+    addArgS(vmm.arena, &argv, &argc, "-device");
+    addArgS(vmm.arena, &argv, &argc, "usb-tablet,bus=xhci0.0");
+
     // Optional host USB devices mapped by bus CSV (e.g. "7,8").
-    // Use a dedicated xHCI controller placed after all existing PCI devices so
-    // their PCI addresses (and Windows NIC identity) stay unchanged.  The
-    // controller is present even when no device is attached yet, allowing
-    // usbHotplugTick() to add/remove usb-host devices via QMP at runtime.
+    // The xHCI controller is present even when no device is attached yet,
+    // allowing usbHotplugTick() to add/remove usb-host devices via QMP.
     if (vm.cfg.usb_buses) |buses_raw| {
         const buses = std.mem.trim(u8, buses_raw, " \t");
         if (buses.len > 0 and buses.len < 63) {
@@ -941,8 +949,6 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
             var ubuf: [2048]u8 = @splat(0);
             const n = c.zvmm_usb_host_scan(@ptrCast(&bz), @ptrCast(&ubuf), ubuf.len);
             if (n >= 0) {
-                addArgS(vmm.arena, &argv, &argc, "-device");
-                addArgS(vmm.arena, &argv, &argc, "qemu-xhci,id=xhci0");
                 if (n > 0) {
                     const ulen = std.mem.indexOfScalar(u8, ubuf[0..], 0) orelse ubuf.len;
                     var lit = std.mem.splitScalar(u8, ubuf[0..ulen], '\n');

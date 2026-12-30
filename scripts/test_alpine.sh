@@ -40,6 +40,7 @@ trap cleanup EXIT
 sleep 0.3
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR/config-share"
+export ROOT_PASSWORD="${ROOT_PASSWORD:-$(openssl rand -hex 6)}"
 "$ROOT/scripts/make_alpine_vms.sh" "$RUN_DIR" 9 >/dev/null
 cp "$CFG" "$RUN_DIR/config-share/"
 cp "$ROOT/zig-out/bin/zvmmctl" "$RUN_DIR/config-share/zvmmctl"
@@ -87,7 +88,7 @@ sleep 2.6
 # log in on vm0's virtual console and run a command observable on the host share
 printf 'type root\n' >&9; sleep 0.05; printf 'key 28 1\n' >&9; sleep 0.03; printf 'key 28 0\n' >&9
 sleep 0.9
-printf 'type zvmmtest\n' >&9; sleep 0.05; printf 'key 28 1\n' >&9; sleep 0.03; printf 'key 28 0\n' >&9
+printf 'type %s\n' "$ROOT_PASSWORD" >&9; sleep 0.05; printf 'key 28 1\n' >&9; sleep 0.03; printf 'key 28 0\n' >&9
 sleep 1.8
 printf 'type touch /mnt/config/ok\n' >&9; sleep 0.05; printf 'key 28 1\n' >&9; sleep 0.03; printf 'key 28 0\n' >&9
 

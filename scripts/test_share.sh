@@ -36,6 +36,7 @@ sleep 0.3
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR/config-share" "$RUN_DIR/ssh"
 ssh-keygen -t ed25519 -N "" -f "$KEY" -q
+export ROOT_PASSWORD="${ROOT_PASSWORD:-$(openssl rand -hex 6)}"
 "$ROOT/scripts/make_alpine_vms.sh" "$RUN_DIR" 9 >/dev/null
 cp "$CFG" "$RUN_DIR/config-share/"
 cp "$ROOT/zig-out/bin/zvmmctl" "$RUN_DIR/config-share/zvmmctl"

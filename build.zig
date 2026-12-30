@@ -92,6 +92,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(dbg_exe);
 
+    const plg_mod = b.createModule(.{
+        .root_source_file = b.path("src/plugind.zig"),
+        .target = ctl_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const plg_exe = b.addExecutable(.{
+        .name = "zvmm-plugind",
+        .root_module = plg_mod,
+        .linkage = .static,
+    });
+    b.installArtifact(plg_exe);
+
     const boot_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
         .os_tag = .uefi,

@@ -2,7 +2,7 @@
 # Full acceptance test with 9 real Alpine VMs on a shared tap bridge:
 #   1. VM switching: click-to-focus + Host+1/2/0/9 hotkeys (grid <-> fullscreen)
 #   2. input/output: uinput mouse click + keyboard login/commands; DRM snapshots
-#   3. Alpine login + command execution via keyboard (root/zvmmtest)
+#   3. Alpine login + command execution via keyboard (root + ROOT_PASSWORD)
 #   4. shared directory read/write (host<->guest, cross-VM, keyboard-driven)
 #   5. inter-VM networking: tap bridge static IPs, vm0 ping/ssh vm1
 #   6. VM power off/on: zvmmctl stop/start vm8 and UI on-demand start (Host+9)
@@ -59,6 +59,7 @@ sleep 0.3
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR/config-share" "$RUN_DIR/share" "$RUN_DIR/ssh"
 ssh-keygen -t ed25519 -N "" -f "$KEY" -q
+export ROOT_PASSWORD="${ROOT_PASSWORD:-$(openssl rand -hex 6)}"
 "$ROOT/scripts/make_alpine_vms.sh" "$RUN_DIR" 9 tap >/dev/null
 cp "$CFG" "$RUN_DIR/config-share/"
 cp "$ROOT/zig-out/bin/zvmmctl" "$RUN_DIR/config-share/zvmmctl"
@@ -172,7 +173,7 @@ host_key 2                 # Host+1 -> fullscreen vm0
 sleep 0.4
 send "type root"; press_enter
 sleep 0.9
-send "type zvmmtest"; press_enter
+send "type $ROOT_PASSWORD"; press_enter
 sleep 1.8
 send "type cat /mnt/share/from-host.txt > /mnt/share/kbd-roundtrip.txt"; press_enter
 ok_round=0

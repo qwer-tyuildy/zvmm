@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the Alpine data disk image for the UKI appliance:
-#  - ext4 image with base qcow2, one preinstalled VM (vm1, root/root),
+#  - ext4 image with base qcow2, one preinstalled VM (vm1, root password from ROOT_PASSWORD env),
 #    cloud-init seed, config-share (zvmmctl), empty share dir, config/zvmm.toml
 #  - other slots (2..9) are intentionally left empty for the user to install.
 set -euo pipefail
@@ -16,7 +16,8 @@ trap 'rm -rf "$STAGE" "$SEEDGEN"' EXIT
 mkdir -p "$STAGE"/{disks,seeds,config-share,share,config/etc}
 cp "$BASE" "$STAGE/disks/alpine-base.qcow2"
 qemu-img create -f qcow2 -F qcow2 -b alpine-base.qcow2 "$STAGE/disks/alpine-vm1.qcow2" >/dev/null
-ROOT_PASSWORD=root "$ROOT/scripts/make_alpine_vms.sh" "$SEEDGEN" 2 >/dev/null
+if [ -z "${ROOT_PASSWORD:-}" ]; then echo "ROOT_PASSWORD environment variable is required" >&2; exit 2; fi
+ROOT_PASSWORD="$ROOT_PASSWORD" "$ROOT/scripts/make_alpine_vms.sh" "$SEEDGEN" 2 >/dev/null
 cp "$SEEDGEN/seeds/seed-vm1.iso" "$STAGE/seeds/seed-vm1.iso"
 cp "$ROOT/zig-out/bin/zvmmctl" "$STAGE/config-share/zvmmctl"
 
@@ -55,7 +56,7 @@ ZVMM_DATA/config layout:
   zvmm.toml   - VMM VM config (read by /sbin/init; overrides /mnt/appdata/uki-alpine.toml)
   etc/        - files overlaid onto rootfs /etc at boot (tmpfs overlay), e.g.
                 etc/hostname, etc/udhcpc/default.script, etc/zvmm/...
-Only vm1 is preinstalled (root password: root). Slots vm2..vm9 are empty for
+Only vm1 is preinstalled (root password set via ROOT_PASSWORD at image build). Slots vm2..vm9 are empty for
 user-installed VMs: add qcow2 overlay + seed ISO under disks/ and seeds/, then
 append a [[vm]] section here and run RELOAD CFG / reboot.
 TXT

@@ -2,7 +2,7 @@
 # Prepare an Ubuntu 26.04 minimal cloud VM image and NoCloud seed ISO using the
 # USTC domestic mirror. Output defaults:
 #   ./ubuntu26.qcow2   (10G virtual disk, cloud image + cloud-init seed)
-#   ./seed-vm2.iso     (NoCloud seed for vm2, root password: root)
+#   ./seed-vm2.iso     (NoCloud seed for vm2, root password from ROOT_PASSWORD env)
 # Usage: make_ubuntu26_vm.sh [out.qcow2] [out-seed.iso]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,7 +13,8 @@ BASE="https://mirrors.ustc.edu.cn/ubuntu-cloud-images/minimal/releases/resolute/
 IMG_NAME="ubuntu-26.04-minimal-cloudimg-amd64.img"
 IMG="$CACHE/$IMG_NAME"
 SUMS="$CACHE/ubuntu26-SHA256SUMS"
-ROOT_PASSWORD="${ROOT_PASSWORD:-root}"
+ROOT_PASSWORD="${ROOT_PASSWORD:-}"
+if [ -z "$ROOT_PASSWORD" ]; then echo "ROOT_PASSWORD environment variable is required" >&2; exit 2; fi
 
 command -v qemu-img >/dev/null || { echo "missing qemu-img" >&2; exit 1; }
 command -v cloud-localds >/dev/null || { echo "missing cloud-localds" >&2; exit 1; }
@@ -73,7 +74,18 @@ write_files:
       Components: main restricted universe multiverse
       Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
       SRC
+  - path: /usr/local/sbin/zvmm-mount-shares.sh
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      modprobe virtiofs 2>/dev/null || true
+      mkdir -p /mnt/share /mnt/config
+      grep -q '^share /mnt/share virtiofs' /etc/fstab 2>/dev/null || echo 'share /mnt/share virtiofs defaults,nofail 0 0' >> /etc/fstab
+      grep -q '^config /mnt/config virtiofs' /etc/fstab 2>/dev/null || echo 'config /mnt/config virtiofs defaults,nofail 0 0' >> /etc/fstab
+      i=1; while [ \$i -le 10 ]; do mount -t virtiofs share /mnt/share 2>/dev/null && break; sleep 1; i=\$((i+1)); done
+      mount -t virtiofs config /mnt/config 2>/dev/null || true
 runcmd:
+  - [ sh, -c, "/usr/local/sbin/zvmm-mount-shares.sh" ]
   - [ /usr/local/sbin/zvmm-ubuntu-mirror.sh ]
   - [ sh, -c, "systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true" ]
   - [ sh, -c, "DEBIAN_FRONTEND=noninteractive apt-get update -qq >/tmp/apt-update.log 2>&1 || true" ]

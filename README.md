@@ -20,12 +20,12 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 - 系统默认不强制 Secure Boot；如启用 Secure Boot，请先把 `images/zvmm-db.cer`
   导入固件信任列表，或暂时关闭 Secure Boot。
 - 首次启动进入 3×3 主界面。默认只预装 1 台虚拟机 `vm1`（Alpine Linux，登录账号
-  `root`，密码 `root`），其余 8 格为空位。
+  `root`，密码在构建镜像时通过 `ROOT_PASSWORD` 环境变量设置），其余 8 格为空位。
 
 ### 首次使用
 
 1. 点击左上角 `vm1` 预览或按 `右 Ctrl + 1` 进入全屏。
-2. 在 guest 登录界面输入 `root` / `root` 登录。
+2. 在 guest 登录界面输入 `root` / 构建时设置的 `ROOT_PASSWORD` 登录。
 3. 按 `右 Ctrl + 0` 或 `Esc` 返回 3×3 网格。
 4. 右侧边栏按分组提供虚拟机控制、系统操作以及网络/终端/文件管理入口。
 
@@ -50,12 +50,16 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 
 | 操作 | 按键 |
 |---|---|
-| 全屏显示第 1–9 台虚拟机 | `Host + 1` … `Host + 9` |
-| 返回 3×3 网格 | `Host + 0`、`Host + G` 或 `Esc` |
-| 切换全屏/网格 | `Host + F` 或 `Host + Enter` |
-| 切换焦点虚拟机 | `Host + Tab`、方向键，或无 Host 时点击卡片 |
+| 全屏显示第 1–9 台虚拟机 | `Host + 1` … `Host + 9`（含数字小键盘） |
+| 返回 3×3 网格 | `Host + 0`、`Host + 小键盘 0`、`Host + G` 或 `Esc` |
+| 切换全屏/网格 | `Host + F`、`Host + Enter` 或 `Host + 小键盘 Enter` |
+| 切换焦点虚拟机 | `Host + Tab`、方向键、`Host + 小键盘 +/-`，或无 Host 时点击卡片 |
 | 全屏下释放/退出 | `Host + 0` 或 `Esc` |
 
+- 3×3 网格直接支持键盘导航：方向键 / Tab 切换焦点，数字键 1–9 或小键盘数字
+  聚焦对应槽位，Enter 或小键盘 Enter 进入全屏，Esc 返回并刷新。
+- 弹窗文本输入、文件管理器、文本编辑器和终端支持数字小键盘数字及 `+ - * / . =`
+  等按键；终端额外支持 Insert、Shift+Tab 与 F1–F12 控制序列。
 - 单击虚拟机卡片聚焦，双击进入全屏。
 - 右键虚拟机卡片打开快捷菜单：进入全屏、左右/上下反转、启动/停止、重启客户机、配置、
   创建/恢复快照、克隆、导出、删除。
@@ -186,6 +190,8 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 | `/mnt/appdata/seeds/` | cloud-init seed ISO 等安装介质 |
 | `/mnt/appdata/share/` | 所有虚拟机共享目录，virtiofs 标签 `share` |
 | `/mnt/appdata/exports/` 或 `share/exports/` | 导出目录 |
+| `/mnt/appdata/plugins/` | 动态插件目录（无需刷写固件即可增删插件） |
+| `/mnt/appdata/logs/plugins/` | 插件动作日志 |
 
 ### 配置示例
 
@@ -231,14 +237,25 @@ grid = true
 
 ### 共享目录
 
-所有虚拟机默认通过 virtiofs 挂载宿主目录 `/mnt/appdata/share`（tag 为 `share`）。
-guest 内可按发行版使用 `mount -t virtiofs share /mnt/share` 或 9p/virtiofs 客户端挂载。
+所有虚拟机默认通过 virtiofs 暴露宿主目录 `/mnt/appdata/share`（tag `share`），配置中的
+`shares = ["config:/mnt/appdata/config-share"]` 会额外暴露 `config` tag。
+
+- Linux 客户机（vm1/vm2 等）通过 cloud-init 自动挂载并持久化到 `/etc/fstab`：
+  - `share` → `/mnt/share`
+  - `config` → `/mnt/config`
+  后续重启会自动挂载，无需手动执行 mount。
+- 也可在 guest 内手动挂载：`mount -t virtiofs share /mnt/share`。
+- Windows 客户机需要安装 VirtIO-FS 驱动（`viofs.sys`）和 WinFsp，并注册服务：
+  `"C:\Program Files\Virtio-Win\VioFS\virtiofs.exe" -m Z: -t share`。
+  当前 `vm4` 已配置为开机自动挂载共享目录到 `Z:`。
 
 ### USB 与音频直通
 
-- USB：配置 `usb_buses = "7,8"` 后，VMM 通过独立的 QEMU xHCI 控制器连接对应宿主
-  USB 总线上的设备（`usb-host`），支持运行时热插拔：插入 U 盘/移动硬盘会自动出现在
-  虚拟机中，拔出时自动移除，无需重启 VM。
+- USB：VMM 为所有虚拟机提供独立的 QEMU xHCI 控制器，`usb-tablet` 以高速模式挂在
+  xHCI 上（HID 端点 `bInterval=4`，约 1ms 轮询，替代旧版全速 10ms 轮询）。
+  配置 `usb_buses = "7,8"` 后，同一控制器还连接对应宿主 USB 总线上的设备
+  （`usb-host`），支持运行时热插拔：插入 U 盘/移动硬盘会自动出现在虚拟机中，
+  拔出时自动移除，无需重启 VM。
 - 音频：配置 `audio = "plughw:0,0"`（或指定 ALSA 设备）后，宿主声卡映射为 guest
   Intel HDA 双向声卡。
 
@@ -274,6 +291,106 @@ overlay_cursor = true
   - 显示驱动实例 `HWCursor = 0`。
   该模式指针统一显示为标准箭头，适合远程控制/虚拟机桌面，切换回 3×3 网格时前端会强制
   刷新光标和画面。
+
+## 动态插件（zvmm-plugind）
+
+从 v51 起固件内置通用插件宿主 `zvmm-plugind`，用户态功能以插件包形式放在持久化数据盘
+`/mnt/appdata/plugins/`，新增/更新插件**不需要重新制作或刷写固件**。
+
+### 使用
+
+- 侧边栏「工具」下方点击「插件」，或按 `Host+P` 打开插件管理面板。
+- 面板会显示插件名称、版本、状态、描述和声明按钮；点击按钮执行对应动作，输出显示在
+  面板底部，同时记录到 `/mnt/appdata/logs/plugins/<id>.log`。
+- 放入/删除插件目录后无需重启：插件面板会定时自动刷新，也可点击「重新加载」或执行
+  `zvmmctl ... plugins reload`。
+- 可单独启用/禁用插件（禁用标记存放在 `/mnt/appdata/plugins/.disabled/`，不会删除插件）。
+- 自带示例插件位于 `/usr/share/zvmm/plugin-examples/system-info/`，可直接复制：
+  `cp -a /usr/share/zvmm/plugin-examples/system-info /mnt/appdata/plugins/`
+
+### 插件目录格式
+
+```text
+/mnt/appdata/plugins/<plugin-id>/
+  plugin.toml
+  bin/run.sh          # 可执行入口，chmod +x
+```
+
+`plugin.toml` 示例：
+
+```toml
+id = "system-info"
+name = "系统信息"
+version = "1.0.0"
+api = 1
+min_host = "v51"
+entry = "bin/run.sh"
+category = "工具"
+icon = "info"
+description = "查看主机版本、内存占用和虚拟机运行状态"
+
+[[button]]
+id = "info"
+label = "查看系统信息"
+style = "primary"
+
+[[button]]
+id = "test"
+label = "测试动作"
+style = "normal"
+```
+
+- `api` 当前为 1；`min_host` 可限制最低系统版本（如 `v51`）。
+- 每个 `[[button]]` 对应插件面板里的一个动作按钮，最多显示 3 个按钮。
+- 插件动作由宿主以子进程执行，工作目录为插件自身目录，环境变量包含：
+  - `ZVMM_PLUGIN_ID`：插件 ID
+  - `ZVMM_PLUGIN_ACTION`：按钮 ID
+  - `ZVMM_PLUGIN_DIR`：插件绝对路径
+  - `ZVMM_HOST_VERSION`：宿主版本
+- 插件 stdin 会收到一行 JSON 动作请求，stdout/stderr 输出会作为结果文本显示（单次最长 30 秒，
+  输出超过上限截断）。
+- 插件程序可以是静态 Zig/C 二进制，或使用 `/bin/busybox sh` 的脚本。
+
+### 命令行
+
+```sh
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins list
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins reload
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins run system-info info
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins disable system-info
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins enable system-info
+/usr/bin/zvmmctl --run-dir /run/zvmm plugins logs system-info
+```
+
+### 边界与安全
+
+- 插件运行在宿主机用户态，可执行本机程序/调用 `zvmmctl`；请只安装可信插件。
+- 插件目录由 root 管理；不要从不可信网络来源直接放入可执行插件。
+- 当前阶段（v1）支持**按需动作插件**；常驻后台服务、系统事件订阅、插件自定义画布/权限沙箱
+  属于后续阶段。
+- 内核模块、QEMU 设备模拟/二进制补丁、GPU/DRM 与启动链修改仍然需要固件更新，不属于插件范围。
+
+## 启动日志与启动失败保留
+
+initramfs 启动阶段支持把完整启动过程和错误写入启动盘 ESP 的日志文件：
+
+```text
+/EFI/zvmm/boot.log        当前启动日志
+/EFI/zvmm/boot.prev.log   上一次启动日志
+```
+
+启用方式是在 UKI cmdline 中加入：
+
+```text
+zvmm.bootlog_partuuid=<ESP 分区的 PARTUUID>
+zvmm.boot_keepalive=1
+```
+
+- `zvmm.bootlog_partuuid`：按 PARTUUID 定位日志 ESP 分区，避免多块盘同名分区选错；
+- `zvmm.boot_keepalive=1`：启动失败时不自动关机，保持屏幕显示错误原因，方便排查；
+- 日志包含 cmdline、已加载模块、所有候选分区、最终选择的分区、dm-verity 校验结果和失败原因；
+- initramfs 已包含 `ahci`/`libahci`、`usb-storage`、`uas`、`nvme`、`nls_iso8859-1`、`nls_utf8` 等模块，支持从 USB 或 SATA/AHCI 磁盘启动并挂载 vfat 日志分区；
+- 启动失败时会打印 `APPLIANCE BOOT FAILED` 及具体原因；如果没有 `zvmm.boot_keepalive=1`，保持原有自动关机行为。
 
 ## 调试端口 1234
 

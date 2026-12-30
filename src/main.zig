@@ -194,6 +194,38 @@ const GRID_COLS: u32 = 3;
 const GRID_ROWS: u32 = 3;
 const GRID_SLOTS: usize = 9;
 
+const PluginButtonInfo = struct {
+    id: [40]u8 = @splat(0),
+    id_len: usize = 0,
+    label: [96]u8 = @splat(0),
+    label_len: usize = 0,
+    style: [16]u8 = @splat(0),
+    style_len: usize = 0,
+};
+
+const PluginInfo = struct {
+    id: [40]u8 = @splat(0),
+    id_len: usize = 0,
+    name: [96]u8 = @splat(0),
+    name_len: usize = 0,
+    version: [24]u8 = @splat(0),
+    version_len: usize = 0,
+    status: [16]u8 = @splat(0),
+    status_len: usize = 0,
+    category: [32]u8 = @splat(0),
+    category_len: usize = 0,
+    icon: [24]u8 = @splat(0),
+    icon_len: usize = 0,
+    desc: [200]u8 = @splat(0),
+    desc_len: usize = 0,
+    err: [160]u8 = @splat(0),
+    err_len: usize = 0,
+    buttons: [6]PluginButtonInfo = @splat(PluginButtonInfo{}),
+    button_count: usize = 0,
+};
+
+const PluginReq = enum { none, list, run, reload, manage };
+
 const App = struct {
     arena: std.mem.Allocator,
     opts: Options,
@@ -356,12 +388,33 @@ const App = struct {
     term_canvas_w: u32 = 0,
     term_canvas_h: u32 = 0,
     term_gpu_tex: c_int = 0,
+    // dynamic plugin host client
+    plugin_fd: c_int = -1,
+    plugin_last_try_ms: i64 = 0,
+    plugin_buf: [16384]u8 = @splat(0),
+    plugin_len: usize = 0,
+    plugin_waiting: bool = false,
+    plugin_have_head: bool = false,
+    plugin_head_ok: bool = false,
+    plugin_req: PluginReq = .none,
+    plugin_req_ms: i64 = 0,
+    plugin_last_list_ms: i64 = 0,
+    plugins: [24]PluginInfo = @splat(PluginInfo{}),
+    plugin_count: usize = 0,
+    plugin_out: [2048]u8 = @splat(0),
+    plugin_out_len: usize = 0,
+    plugin_out_ok: bool = true,
+    plugin_out_title: [128]u8 = @splat(0),
+    plugin_out_title_len: usize = 0,
+    plugin_busy: bool = false,
+    plugin_busy_text: [128]u8 = @splat(0),
+    plugin_busy_text_len: usize = 0,
 };
 
 const MenuAction = enum { fullscreen, flip_x, flip_y, start, stop, reset, config, snapshot, restore_snap, clone_vm, export_vm, delete_vm, cancel };
 const MENU_MAX_ITEMS: usize = 14;
 const MenuItem = struct { action: MenuAction, label: []const u8 };
-const ModalKind = enum { none, create, config, delete, network, terminal, files, filepick, prompt, edit };
+const ModalKind = enum { none, create, config, delete, network, terminal, files, filepick, prompt, edit, plugins };
 const MAX_MODAL_FIELDS = 12;
 const ModalField = struct { label: []const u8, value: [128]u8 = @splat(0), len: usize = 0 };
 const FileEntry = struct { name: [160]u8 = @splat(0), name_len: usize = 0, is_dir: bool = false, size: u64 = 0 };
@@ -1036,7 +1089,7 @@ fn sidebarButtonTop(app: *const App) u32 {
 }
 
 const SidebarLayout = struct {
-    rects: [9]Rect,
+    rects: [10]Rect,
     vm_head_y: u32,
     sys_head_y: u32,
     tools_head_y: u32,
@@ -1080,19 +1133,22 @@ fn sidebarLayout(app: *const App) SidebarLayout {
     out.rects[6] = .{ .x = x0, .y = y, .w = col3, .h = bh };
     out.rects[7] = .{ .x = x0 + col3 + gap, .y = y, .w = col3, .h = bh };
     out.rects[8] = .{ .x = x0 + 2 * (col3 + gap), .y = y, .w = col3, .h = bh };
+    y += bh + gap;
+    // 插件：动态功能入口（插件包放在 /mnt/appdata/plugins）
+    out.rects[9] = .{ .x = x0, .y = y, .w = w, .h = bh };
     y += bh;
     out.bottom = y;
     return out;
 }
 
 fn sidebarButtonRect(app: *const App, idx: usize) Rect {
-    if (idx >= 9) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    if (idx >= 10) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     return sidebarLayout(app).rects[idx];
 }
 
 fn sidebarButtonAt(app: *const App, x: i32, y: i32) ?usize {
     const lay = sidebarLayout(app);
-    for (0..9) |i| {
+    for (0..10) |i| {
         if (pointerInRect(lay.rects[i], x, y)) return i;
     }
     return null;
@@ -1109,6 +1165,7 @@ fn sidebarButtonLabel(idx: usize) []const u8 {
         6 => "网络",
         7 => "终端",
         8 => "文件",
+        9 => "插件",
         else => "",
     };
 }
@@ -1124,6 +1181,7 @@ fn sidebarButtonAccent(idx: usize) u32 {
         6 => 0xFFA78BFA,
         7 => 0xFF34D399,
         8 => 0xFFFBBF24,
+        9 => 0xFFF472B6,
         else => 0xFF94A3B8,
     };
 }
@@ -1195,6 +1253,15 @@ fn drawSidebarIcon(app: *App, idx: usize, x: u32, y: u32, color: u32) void {
             uiRect(app, x + 2, y + 3, 6, 2, color);
             uiRect(app, x + 1, y + 5, 14, 9, color);
         },
+        9 => {
+            // puzzle / plug shape
+            uiRect(app, x + 3, y + 4, 10, 10, color);
+            uiRect(app, x + 6, y + 2, 4, 2, color);
+            uiRect(app, x + 6, y + 14, 4, 2, color);
+            uiRect(app, x + 1, y + 7, 2, 4, color);
+            uiRect(app, x + 13, y + 7, 2, 4, color);
+            uiRect(app, x + 6, y + 7, 4, 4, 0xFF1B2432);
+        },
         else => {},
     }
 }
@@ -1246,6 +1313,10 @@ fn handleSidebarButton(app: *App, idx: usize) void {
         8 => {
             std.debug.print("ui: sidebar FILES\n", .{});
             openFileModal(app, "/mnt/appdata", .files, .none, 0);
+        },
+        9 => {
+            std.debug.print("ui: sidebar PLUGINS\n", .{});
+            openPluginsModal(app);
         },
         else => {},
     }
@@ -1362,7 +1433,7 @@ fn drawSidebarCommon(app: *App) void {
     drawSidebarSection(app, tx, lay.tools_head_y, sw - 2 * pad, "工具");
 
     // action buttons
-    for (0..9) |i| {
+    for (0..10) |i| {
         const r = lay.rects[i];
         const hover = pointerInRect(r, app.ptr_x, app.ptr_y);
         const accent = sidebarButtonAccent(i);
@@ -2116,11 +2187,6 @@ fn composite(app: *App) void {
             const vm = &app.vms[idx];
             if (vmDisplayRect(app, idx)) |dr| {
                 drawScaledNearest(app.canvas, W, dr.x, dr.y, dr.w, dr.h, vm.pixels.?, vm.width, vm.height, vm.stride, vm.flip_x, vm.flip_y);
-                const bw: u32 = 2;
-                fillRect(app.canvas, W, dr.x, dr.y, dr.w, bw, 0xFFFFFFFF);
-                fillRect(app.canvas, W, dr.x, dr.y + dr.h - bw, dr.w, bw, 0xFFFFFFFF);
-                fillRect(app.canvas, W, dr.x, dr.y, bw, dr.h, 0xFFFFFFFF);
-                fillRect(app.canvas, W, dr.x + dr.w - bw, dr.y, bw, dr.h, 0xFFFFFFFF);
             } else {
                 drawPlaceholder(app, .{ .x = 0, .y = 0, .w = W, .h = H }, vm.state);
                 var lbuf: [96]u8 = undefined;
@@ -2837,16 +2903,55 @@ fn setFullscreen(app: *App, on: bool) void {
     }
 }
 
+fn keypadDigit(key: u32) ?usize {
+    return switch (key) {
+        c.KEY_KP1 => 0,
+        c.KEY_KP2 => 1,
+        c.KEY_KP3 => 2,
+        c.KEY_KP4 => 3,
+        c.KEY_KP5 => 4,
+        c.KEY_KP6 => 5,
+        c.KEY_KP7 => 6,
+        c.KEY_KP8 => 7,
+        c.KEY_KP9 => 8,
+        else => null,
+    };
+}
+
+fn numberKeySlot(key: u32) ?usize {
+    if (key >= c.KEY_1 and key <= c.KEY_9) return @intCast(key - c.KEY_1);
+    return keypadDigit(key);
+}
+
+fn isUpKey(key: u32) bool {
+    return key == c.KEY_UP or key == c.KEY_KP8;
+}
+
+fn isDownKey(key: u32) bool {
+    return key == c.KEY_DOWN or key == c.KEY_KP2;
+}
+
+fn isLeftKey(key: u32) bool {
+    return key == c.KEY_LEFT or key == c.KEY_KP4;
+}
+
+fn isRightKey(key: u32) bool {
+    return key == c.KEY_RIGHT or key == c.KEY_KP6;
+}
+
+fn isEnterKey(key: u32) bool {
+    return key == c.KEY_ENTER or key == c.KEY_KPENTER;
+}
+
 fn handleHotkey(app: *App, key: u32) void {
-    if (key >= c.KEY_1 and key <= c.KEY_9) {
-        const idx: usize = @intCast(key - c.KEY_1);
+    if (numberKeySlot(key)) |idx| {
         if (idx < app.count) {
             setFullscreen(app, true);
             focusSlot(app, idx, "hotkey-digit");
         }
         return;
     }
-    if (key == c.KEY_0 or key == c.KEY_G) {
+    if (key == c.KEY_0 or key == c.KEY_KP0 or key == c.KEY_G) {
         setFullscreen(app, false);
         logFocus(app, "hotkey-grid");
         onPointerUpdate(app);
@@ -2854,13 +2959,15 @@ fn handleHotkey(app: *App, key: u32) void {
         setFullscreen(app, true);
         logFocus(app, "hotkey-focus");
         onPointerUpdate(app);
-    } else if (key == c.KEY_ENTER) {
+    } else if (key == c.KEY_P) {
+        if (app.modal == .none) openPluginsModal(app);
+    } else if (isEnterKey(key)) {
         setFullscreen(app, !app.layout_focus);
         logFocus(app, "hotkey-toggle");
         onPointerUpdate(app);
-    } else if (key == c.KEY_TAB or key == c.KEY_RIGHT or key == c.KEY_DOWN) {
+    } else if (key == c.KEY_TAB or isRightKey(key) or isDownKey(key) or key == c.KEY_KPPLUS) {
         focusCycle(app, 1);
-    } else if (key == c.KEY_LEFT or key == c.KEY_UP) {
+    } else if (isLeftKey(key) or isUpKey(key) or key == c.KEY_KPMINUS) {
         focusCycle(app, -1);
     } else if (key == c.KEY_ESC) {
         if (app.menu_open) {
@@ -2900,6 +3007,37 @@ fn onKeyEvent(app: *App, key: u32, value: i32) void {
         if (!pressed) app.consumed[key] = false;
         return;
     }
+
+    // 3x3 main screen keyboard navigation (no Host key required).
+    if (!app.layout_focus) {
+        if (app.menu_open) {
+            if (pressed and key == c.KEY_ESC) {
+                app.menu_open = false;
+                app.need_redraw = true;
+            }
+            return;
+        }
+        if (pressed) {
+            if (numberKeySlot(key)) |idx| {
+                if (idx < app.count) focusSlot(app, idx, "grid-digit");
+            } else if (key == c.KEY_TAB or isRightKey(key) or isDownKey(key)) {
+                focusCycle(app, 1);
+            } else if (isLeftKey(key) or isUpKey(key)) {
+                focusCycle(app, -1);
+            } else if (isEnterKey(key)) {
+                if (app.focused < app.count) {
+                    setFullscreen(app, true);
+                    logFocus(app, "grid-enter");
+                    onPointerUpdate(app);
+                }
+            } else if (key == c.KEY_ESC) {
+                setFullscreen(app, false);
+                logFocus(app, "hotkey-esc");
+                onPointerUpdate(app);
+            }
+        }
+        return;
+    }
     forwardKey(app, key, pressed);
 }
 
@@ -2932,6 +3070,10 @@ fn onMouseButton(app: *App, code: u32, value: i32) void {
                     if (is_dir or app.modal == .filepick) fileActivate(app);
                 } else if (modalButtonAt(app, app.ptr_x, app.ptr_y)) |bi| {
                     modalButtonClick(app, bi);
+                }
+            } else if (app.modal == .plugins) {
+                if (!pluginModalClick(app, app.ptr_x, app.ptr_y)) {
+                    if (modalButtonAt(app, app.ptr_x, app.ptr_y)) |bi| modalButtonClick(app, bi);
                 }
             } else if (app.modal == .network or app.modal == .terminal or app.modal == .edit or app.modal == .prompt) {
                 if (app.modal == .network) {
@@ -3653,11 +3795,6 @@ fn compositeGpu(app: *App) void {
                 } else {
                     drawPlaceholderGpu(app, dr, vm.state);
                 }
-                const bw: u32 = 2;
-                gpuRect(app, dr.x, dr.y, dr.w, bw, 0xFFFFFFFF);
-                gpuRect(app, dr.x, dr.y + dr.h - bw, dr.w, bw, 0xFFFFFFFF);
-                gpuRect(app, dr.x, dr.y, bw, dr.h, 0xFFFFFFFF);
-                gpuRect(app, dr.x + dr.w - bw, dr.y, bw, dr.h, 0xFFFFFFFF);
             } else {
                 drawPlaceholderGpu(app, .{ .x = 0, .y = 0, .w = W, .h = H }, vm.state);
                 var lbuf: [96]u8 = undefined;
@@ -4234,7 +4371,7 @@ fn modalConfirm(app: *App) void {
         .delete => confirmDelete(app),
         .prompt => confirmPrompt(app),
         .edit => editorSave(app),
-        .network, .terminal, .files, .filepick => {},
+        .network, .terminal, .files, .filepick, .plugins => {},
     }
 }
 
@@ -6213,11 +6350,484 @@ fn fileActionClick(app: *App, a: FileAction) void {
     }
 }
 
+// ---------- dynamic plugin host client + plugin manager modal ----------
+
+fn fixedSet(dst: []u8, len: *usize, src: []const u8) void {
+    const n = @min(dst.len, src.len);
+    @memcpy(dst[0..n], src[0..n]);
+    len.* = n;
+}
+
+fn fixedSlice(buf: []const u8, len: usize) []const u8 {
+    return buf[0..@min(buf.len, len)];
+}
+
+fn pluginClose(app: *App) void {
+    if (app.plugin_fd >= 0) {
+        _ = c.close(app.plugin_fd);
+        app.plugin_fd = -1;
+    }
+    app.plugin_len = 0;
+    app.plugin_waiting = false;
+    app.plugin_have_head = false;
+    app.plugin_req = .none;
+}
+
+fn onPluginReady(ud: ?*anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ud.?));
+    if (app.plugin_fd < 0) return;
+    var eof = false;
+    while (true) {
+        if (app.plugin_len >= app.plugin_buf.len) {
+            app.plugin_len = 0;
+        }
+        const n = c.read(app.plugin_fd, app.plugin_buf[app.plugin_len..].ptr, app.plugin_buf.len - app.plugin_len);
+        if (n < 0) break;
+        if (n == 0) {
+            eof = true;
+            break;
+        }
+        app.plugin_len += @intCast(n);
+        if (app.plugin_len >= app.plugin_buf.len) break;
+    }
+    pluginConsumeLines(app);
+    if (eof) {
+        const was_waiting = app.plugin_waiting;
+        pluginClose(app);
+        app.plugin_busy = false;
+        if (was_waiting) pluginSetOutput(app, false, "插件服务", "与 zvmm-plugind 的连接已断开");
+        app.plugin_last_try_ms = nowMs();
+    }
+    app.need_redraw = true;
+}
+
+fn pluginConsumeLines(app: *App) void {
+    while (true) {
+        const nl = std.mem.indexOfScalar(u8, app.plugin_buf[0..app.plugin_len], '\n') orelse break;
+        var line = app.plugin_buf[0..nl];
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        // Copy the line out before shifting the buffer.
+        var line_copy: [2048]u8 = undefined;
+        const ln = @min(line.len, line_copy.len);
+        @memcpy(line_copy[0..ln], line[0..ln]);
+        const rest = app.plugin_len - (nl + 1);
+        if (rest > 0) std.mem.copyForwards(u8, app.plugin_buf[0..rest], app.plugin_buf[nl + 1 .. app.plugin_len]);
+        app.plugin_len = rest;
+        pluginHandleLine(app, line_copy[0..ln]);
+    }
+}
+
+fn pluginSetOutput(app: *App, ok: bool, title: []const u8, text: []const u8) void {
+    app.plugin_out_ok = ok;
+    fixedSet(&app.plugin_out_title, &app.plugin_out_title_len, title);
+    const n = @min(app.plugin_out.len, text.len);
+    @memcpy(app.plugin_out[0..n], text[0..n]);
+    app.plugin_out_len = n;
+    app.plugin_busy = false;
+    app.need_redraw = true;
+}
+
+fn pluginParseListLine(app: *App, line: []const u8) void {
+    if (!std.mem.startsWith(u8, line, "PLUGIN|")) return;
+    if (app.plugin_count >= app.plugins.len) return;
+    var it = std.mem.splitScalar(u8, line[7..], '|');
+    const id = it.next() orelse "";
+    const name = it.next() orelse "";
+    const ver = it.next() orelse "";
+    const status = it.next() orelse "";
+    const cat = it.next() orelse "";
+    const icon = it.next() orelse "";
+    const btns = it.next() orelse "";
+    const desc = it.next() orelse "";
+    const errm = it.next() orelse "";
+    const info = &app.plugins[app.plugin_count];
+    info.* = .{};
+    fixedSet(&info.id, &info.id_len, id);
+    fixedSet(&info.name, &info.name_len, name);
+    fixedSet(&info.version, &info.version_len, ver);
+    fixedSet(&info.status, &info.status_len, status);
+    fixedSet(&info.category, &info.category_len, cat);
+    fixedSet(&info.icon, &info.icon_len, icon);
+    fixedSet(&info.desc, &info.desc_len, desc);
+    fixedSet(&info.err, &info.err_len, errm);
+    var bit = std.mem.splitScalar(u8, btns, ',');
+    while (bit.next()) |bs| {
+        if (bs.len == 0 or info.button_count >= info.buttons.len) continue;
+        var b_it = std.mem.splitScalar(u8, bs, ':');
+        const bid = b_it.next() orelse "";
+        const blabel = b_it.next() orelse "";
+        const bstyle = b_it.next() orelse "";
+        const b = &info.buttons[info.button_count];
+        fixedSet(&b.id, &b.id_len, bid);
+        fixedSet(&b.label, &b.label_len, blabel);
+        fixedSet(&b.style, &b.style_len, bstyle);
+        info.button_count += 1;
+    }
+    app.plugin_count += 1;
+}
+
+fn pluginHandleLine(app: *App, line: []const u8) void {
+    if (!app.plugin_have_head) {
+        if (std.mem.eql(u8, line, "ok")) {
+            app.plugin_have_head = true;
+            app.plugin_head_ok = true;
+            if (app.plugin_req == .list) app.plugin_count = 0;
+        } else if (std.mem.eql(u8, line, "err")) {
+            app.plugin_have_head = true;
+            app.plugin_head_ok = false;
+        }
+        return;
+    }
+    if (app.plugin_req == .list) {
+        if (std.mem.eql(u8, line, "END")) {
+            app.plugin_waiting = false;
+            app.plugin_have_head = false;
+            app.plugin_req = .none;
+            app.plugin_last_list_ms = nowMs();
+            app.need_redraw = true;
+            return;
+        }
+        pluginParseListLine(app, line);
+        return;
+    }
+    // Single-result requests: strip "KIND|" prefix.
+    var text = line;
+    if (std.mem.indexOfScalar(u8, line, '|')) |bar| {
+        if (bar <= 8) text = line[bar + 1 ..];
+    }
+    const req = app.plugin_req;
+    app.plugin_busy = false;
+    app.plugin_waiting = false;
+    app.plugin_have_head = false;
+    app.plugin_req = .none;
+    if (req == .run) {
+        pluginSetOutput(app, app.plugin_head_ok, fixedSlice(&app.plugin_out_title, app.plugin_out_title_len), text);
+    } else if (req == .reload) {
+        app.plugin_busy = false;
+        pluginSetOutput(app, app.plugin_head_ok, "重新加载插件", text);
+        app.plugin_last_list_ms = 0;
+        if (app.modal == .plugins) pluginRequestList(app);
+    } else if (req == .manage) {
+        pluginSetOutput(app, app.plugin_head_ok, "插件管理", text);
+        app.plugin_last_list_ms = 0;
+        if (app.modal == .plugins) pluginRequestList(app);
+    }
+}
+
+fn pluginConnectSocket(app: *App) bool {
+    if (app.plugin_fd >= 0) return true;
+    app.plugin_last_try_ms = nowMs();
+    var pbuf: [320]u8 = undefined;
+    const ps = std.fmt.bufPrint(&pbuf, "{s}/plugin.sock", .{app.opts.run_dir}) catch return false;
+    pbuf[ps.len] = 0;
+    const fd = c.zvmm_connect_unix(@ptrCast(pbuf[0 .. ps.len + 1].ptr), 0);
+    if (fd < 0) return false;
+    _ = c.zvmm_set_nonblock(fd);
+    app.plugin_fd = fd;
+    app.plugin_len = 0;
+    c.zmain_add_fd(fd, onPluginReady, app);
+    std.debug.print("plugins: connected to zvmm-plugind ({s})\n", .{ps});
+    return true;
+}
+
+fn pluginSend(a: *App, line: []const u8, kind: PluginReq) bool {
+    if (a.plugin_fd < 0) {
+        _ = pluginConnectSocket(a);
+    }
+    if (a.plugin_fd < 0) {
+        pluginSetOutput(a, false, "插件服务", "未连接到 zvmm-plugind（/run/zvmm/plugin.sock）");
+        return false;
+    }
+    var buf: [1024]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "{s}\n", .{line}) catch return false;
+    var off: usize = 0;
+    while (off < msg.len) {
+        const n = c.write(a.plugin_fd, msg.ptr + off, msg.len - off);
+        if (n <= 0) {
+            pluginClose(a);
+            pluginSetOutput(a, false, "插件服务", "写入插件服务失败，请重试");
+            return false;
+        }
+        off += @intCast(n);
+    }
+    a.plugin_waiting = true;
+    a.plugin_req = kind;
+    a.plugin_req_ms = nowMs();
+    a.plugin_have_head = false;
+    a.plugin_len = 0;
+    return true;
+}
+
+fn pluginRequestList(app: *App) void {
+    if (app.plugin_waiting) return;
+    if (!pluginSend(app, "list", .list)) return;
+    // A list response does not use the output/status panel.
+    app.plugin_busy = false;
+    app.need_redraw = true;
+}
+
+fn pluginReload(app: *App) void {
+    if (app.plugin_waiting) return;
+    app.plugin_busy = true;
+    fixedSet(&app.plugin_busy_text, &app.plugin_busy_text_len, "正在重新扫描插件目录...");
+    fixedSet(&app.plugin_out_title, &app.plugin_out_title_len, "重新加载插件");
+    app.plugin_out_len = 0;
+    if (!pluginSend(app, "reload", .reload)) return;
+    app.need_redraw = true;
+}
+
+fn pluginRunAction(app: *App, plugin_idx: usize, action: []const u8) void {
+    if (app.plugin_waiting or app.plugin_busy) return;
+    if (plugin_idx >= app.plugin_count) return;
+    const p = &app.plugins[plugin_idx];
+    var title: [128]u8 = undefined;
+    const ts = std.fmt.bufPrint(&title, "{s} · {s}", .{ fixedSlice(&p.name, p.name_len), action }) catch "插件动作";
+    fixedSet(&app.plugin_out_title, &app.plugin_out_title_len, ts);
+    fixedSet(&app.plugin_busy_text, &app.plugin_busy_text_len, "正在执行插件动作...");
+    app.plugin_out_len = 0;
+    app.plugin_out_ok = true;
+    app.plugin_busy = true;
+    var req: [256]u8 = undefined;
+    const rs = std.fmt.bufPrint(&req, "run|{s}|{s}", .{ fixedSlice(&p.id, p.id_len), action }) catch {
+        app.plugin_busy = false;
+        return;
+    };
+    if (!pluginSend(app, rs, .run)) return;
+    app.need_redraw = true;
+}
+
+fn pluginToggle(app: *App, plugin_idx: usize) void {
+    if (app.plugin_waiting or app.plugin_busy) return;
+    if (plugin_idx >= app.plugin_count) return;
+    const p = &app.plugins[plugin_idx];
+    const enabled = !std.mem.eql(u8, fixedSlice(&p.status, p.status_len), "disabled");
+    var req: [128]u8 = undefined;
+    const rs = std.fmt.bufPrint(&req, "{s}|{s}", .{ if (enabled) "disable" else "enable", fixedSlice(&p.id, p.id_len) }) catch return;
+    fixedSet(&app.plugin_out_title, &app.plugin_out_title_len, "插件管理");
+    fixedSet(&app.plugin_busy_text, &app.plugin_busy_text_len, if (enabled) "正在禁用插件..." else "正在启用插件...");
+    app.plugin_out_len = 0;
+    app.plugin_busy = true;
+    if (!pluginSend(app, rs, .manage)) return;
+    app.need_redraw = true;
+}
+
+fn pluginPoll(app: *App) void {
+    if (app.plugin_fd < 0 and nowMs() - app.plugin_last_try_ms >= 1000) {
+        _ = pluginConnectSocket(app);
+    }
+    if (app.plugin_waiting and nowMs() - app.plugin_req_ms > 35000) {
+        pluginClose(app);
+        app.plugin_busy = false;
+        pluginSetOutput(app, false, "插件服务", "插件响应超时，连接已重置");
+    }
+    if (app.modal == .plugins and app.plugin_fd >= 0 and !app.plugin_waiting and nowMs() - app.plugin_last_list_ms >= 1500) {
+        pluginRequestList(app);
+    }
+}
+
+fn openPluginsModal(app: *App) void {
+    app.modal = .plugins;
+    app.modal_error_len = 0;
+    app.plugin_last_list_ms = 0;
+    app.need_redraw = true;
+    pluginRequestList(app);
+}
+
+fn pluginCardHeight() u32 {
+    return 108;
+}
+
+fn pluginModalLayout(app: *const App, r: Rect) struct { top: u32, bottom: u32, reserve: bool } {
+    const reserve = app.plugin_busy or app.plugin_out_len > 0;
+    const top = r.y + 66;
+    var bottom = r.y + r.h - 84;
+    if (reserve and bottom > top + 180) bottom -= 146;
+    return .{ .top = top, .bottom = bottom, .reserve = reserve };
+}
+
+fn pluginVisibleRows(app: *const App) usize {
+    const r = modalRect(app);
+    const lay = pluginModalLayout(app, r);
+    const h = pluginCardHeight() + 10;
+    if (lay.bottom <= lay.top) return 1;
+    const n = (lay.bottom - lay.top) / h;
+    return @max(1, @min(@as(u32, 6), n));
+}
+
+fn pluginCardRect(app: *const App, idx: usize) Rect {
+    const r = modalRect(app);
+    const lay = pluginModalLayout(app, r);
+    const pad: u32 = 28;
+    const h = pluginCardHeight();
+    return .{ .x = r.x + pad, .y = lay.top + @as(u32, @intCast(idx)) * (h + 10), .w = r.w - 2 * pad, .h = h };
+}
+
+fn pluginActionRect(app: *const App, card: Rect, bi: usize, count: usize) Rect {
+    _ = app;
+    const bw: u32 = 128;
+    const bh: u32 = 30;
+    const gap: u32 = 8;
+    const toggle_w: u32 = 74;
+    const total = @as(u32, @intCast(count)) * bw + @as(u32, @intCast(if (count > 1) count - 1 else 0)) * gap;
+    const toggle_x = card.x + card.w - 16 - toggle_w;
+    const x0 = if (toggle_x > total + 28) toggle_x - 12 - total else card.x + 16;
+    return .{ .x = x0 + @as(u32, @intCast(bi)) * (bw + gap), .y = card.y + card.h - 42, .w = bw, .h = bh };
+}
+
+fn pluginToggleRect(card: Rect) Rect {
+    return .{ .x = card.x + card.w - 16 - 74, .y = card.y + card.h - 42, .w = 74, .h = 30 };
+}
+
+fn pluginModalClick(app: *App, x: i32, y: i32) bool {
+    const vis = pluginVisibleRows(app);
+    var idx: usize = 0;
+    while (idx < app.plugin_count and idx < vis) : (idx += 1) {
+        const card = pluginCardRect(app, idx);
+        if (!pointerInRect(card, x, y)) continue;
+        const p = &app.plugins[idx];
+        if (pointerInRect(pluginToggleRect(card), x, y)) {
+            pluginToggle(app, idx);
+            return true;
+        }
+        const nb = @min(p.button_count, 3);
+        for (0..nb) |bi| {
+            if (pointerInRect(pluginActionRect(app, card, bi, nb), x, y)) {
+                pluginRunAction(app, idx, fixedSlice(&p.buttons[bi].id, p.buttons[bi].id_len));
+                return true;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn drawWrappedLines(app: *App, x: u32, y: u32, max_w: u32, text: []const u8, color: u32, scale: u32, max_lines: u32) void {
+    var off: usize = 0;
+    var line: u32 = 0;
+    const line_h: u32 = if (scale >= 2) 22 else 17;
+    while (off < text.len and line < max_lines) {
+        var end = off;
+        var w: u32 = 0;
+        while (end < text.len) {
+            const clen = std.unicode.utf8ByteSequenceLength(text[end]) catch 1;
+            const next = @min(text.len, end + clen);
+            const cw = textWidth(text[end..next], scale);
+            if (w + cw > max_w and end > off) break;
+            w += cw;
+            end = next;
+        }
+        if (end == off) break;
+        uiText(app, x, y + line * line_h, text[off..end], color, scale);
+        off = end;
+        line += 1;
+    }
+}
+
+fn drawPluginsModal(app: *App, r: Rect, pad: u32) void {
+    const lay = pluginModalLayout(app, r);
+    const vis = pluginVisibleRows(app);
+    var info: [160]u8 = undefined;
+    const info_s = if (app.plugin_fd < 0)
+        "插件服务未连接"
+    else
+        std.fmt.bufPrint(&info, "插件目录 /mnt/appdata/plugins · 共 {d} 个插件 · 放入插件包后自动热加载", .{app.plugin_count}) catch "插件";
+    uiText(app, r.x + pad, r.y + 64, fitTextPrefix(info_s, r.w - 2 * pad, 1), 0xFF94A3B8, 1);
+
+    if (app.plugin_count == 0) {
+        const box = Rect{ .x = r.x + pad, .y = lay.top + 10, .w = r.w - 2 * pad, .h = 130 };
+        uiRect(app, box.x, box.y, box.w, box.h, 0xFF0F1622);
+        uiStroke(app, box, 1, 0xFF334155);
+        uiText(app, box.x + 20, box.y + 24, "未发现插件", 0xFFE2E8F0, 2);
+        const hint1 = "将插件目录放入 /mnt/appdata/plugins/<id>/（包含 plugin.toml 与可执行入口）";
+        const hint2 = "示例插件位于 /usr/share/zvmm/plugin-examples，可直接复制到数据盘；无需刷写固件。";
+        drawWrappedLines(app, box.x + 20, box.y + 64, box.w - 40, hint1, 0xFF94A3B8, 1, 2);
+        drawWrappedLines(app, box.x + 20, box.y + 86, box.w - 40, hint2, 0xFF64748B, 1, 2);
+    }
+
+    var idx: usize = 0;
+    while (idx < app.plugin_count and idx < vis) : (idx += 1) {
+        const p = &app.plugins[idx];
+        const card = pluginCardRect(app, idx);
+        const status_s = fixedSlice(&p.status, p.status_len);
+        const ready = std.mem.eql(u8, status_s, "ready");
+        const disabled = std.mem.eql(u8, status_s, "disabled");
+        const accent: u32 = if (ready) 0xFF22C55E else if (disabled) 0xFF64748B else 0xFFEF4444;
+        uiRect(app, card.x, card.y, card.w, card.h, 0xFF101827);
+        uiStroke(app, card, 1, 0xFF2A3648);
+        uiRect(app, card.x, card.y, 4, card.h, accent);
+
+        const title = fixedSlice(&p.name, p.name_len);
+        uiText(app, card.x + 18, card.y + 12, fitTextPrefix(title, card.w / 2, 2), 0xFFF1F5F9, 2);
+        const id_s = fixedSlice(&p.id, p.id_len);
+        var sub: [160]u8 = undefined;
+        const sub_s = std.fmt.bufPrint(&sub, "ID: {s}  ·  v{s}  ·  {s}", .{ id_s, fixedSlice(&p.version, p.version_len), fixedSlice(&p.category, p.category_len) }) catch id_s;
+        uiText(app, card.x + 18, card.y + 40, fitTextPrefix(sub_s, card.w - 190, 1), 0xFF94A3B8, 1);
+
+        const badge_txt: []const u8 = if (ready) "运行就绪" else if (disabled) "已禁用" else "错误";
+        const bw: u32 = 86;
+        const bx = card.x + card.w - 16 - bw;
+        uiRect(app, bx, card.y + 12, bw, 24, if (ready) 0xFF14532D else if (disabled) 0xFF334155 else 0xFF7F1D1D);
+        uiText(app, bx + (bw - textWidth(badge_txt, 1)) / 2, card.y + 17, badge_txt, if (ready) 0xFF86EFAC else if (disabled) 0xFFCBD5E1 else 0xFFFCA5A5, 1);
+
+        if (p.desc_len > 0) {
+            uiText(app, card.x + 18, card.y + 58, fitTextPrefix(fixedSlice(&p.desc, p.desc_len), card.w - 190, 1), 0xFFCBD5E1, 1);
+        } else if (!ready and p.err_len > 0) {
+            uiText(app, card.x + 18, card.y + 58, fitTextPrefix(fixedSlice(&p.err, p.err_len), card.w - 190, 1), 0xFFFCA5A5, 1);
+        } else {
+            uiText(app, card.x + 18, card.y + 58, "无描述", 0xFF64748B, 1);
+        }
+        if (!ready and p.err_len > 0 and p.desc_len > 0) {
+            uiText(app, card.x + 18, card.y + 74, fitTextPrefix(fixedSlice(&p.err, p.err_len), card.w - 190, 1), 0xFFFCA5A5, 1);
+        }
+
+        // Toggle button
+        const tr = pluginToggleRect(card);
+        const tlabel: []const u8 = if (disabled) "启用" else "禁用";
+        uiRoundRect(app, tr.x, tr.y, tr.w, tr.h, @as(u32, 6), if (disabled) 0xFF22C55E else 0xFF64748B);
+        uiText(app, tr.x + (tr.w - textWidth(tlabel, 1)) / 2, tr.y + 8, tlabel, if (disabled) 0xFF86EFAC else 0xFFE2E8F0, 1);
+
+        // Action buttons
+        const nb = @min(p.button_count, 3);
+        for (0..nb) |bi| {
+            const b = &p.buttons[bi];
+            const br = pluginActionRect(app, card, bi, nb);
+            const hover = pointerInRect(br, app.ptr_x, app.ptr_y);
+            const primary = std.mem.eql(u8, fixedSlice(&b.style, b.style_len), "primary");
+            _ = hover;
+            uiRoundRect(app, br.x, br.y, br.w, br.h, @as(u32, 6), if (primary and ready) 0xFF60A5FA else 0xFF334155);
+            uiText(app, br.x + (br.w - textWidth(fixedSlice(&b.label, b.label_len), 1)) / 2, br.y + 8, fitTextPrefix(fixedSlice(&b.label, b.label_len), br.w - 8, 1), if (ready) 0xFFF1F5F9 else 0xFF64748B, 1);
+        }
+    }
+    if (app.plugin_count > vis) {
+        var more: [80]u8 = undefined;
+        const ms = std.fmt.bufPrint(&more, "还有 {d} 个插件未显示", .{app.plugin_count - vis}) catch "";
+        uiText(app, r.x + pad, lay.bottom + 6, ms, 0xFF94A3B8, 1);
+    }
+
+    if (lay.reserve) {
+        const out_h: u32 = 132;
+        const ob = Rect{ .x = r.x + pad, .y = r.y + r.h - 84 - out_h, .w = r.w - 2 * pad, .h = out_h };
+        uiRect(app, ob.x, ob.y, ob.w, ob.h, 0xFF0B1220);
+        uiStroke(app, ob, 1, if (app.plugin_busy) 0xFF3B82F6 else if (app.plugin_out_ok) 0xFF2A6A4A else 0xFF6B2C2C);
+        uiRect(app, ob.x, ob.y, 4, ob.h, if (app.plugin_busy) 0xFF3B82F6 else if (app.plugin_out_ok) 0xFF22C55E else 0xFFEF4444);
+        const ot = fixedSlice(&app.plugin_out_title, app.plugin_out_title_len);
+        uiText(app, ob.x + 16, ob.y + 10, if (ot.len > 0) ot else "插件输出", 0xFFE2E8F0, 1);
+        if (app.plugin_busy) {
+            uiText(app, ob.x + 16, ob.y + 42, fitTextPrefix(fixedSlice(&app.plugin_busy_text, app.plugin_busy_text_len), ob.w - 32, 2), 0xFF93C5FD, 2);
+        } else if (app.plugin_out_len == 0) {
+            uiText(app, ob.x + 16, ob.y + 42, "暂无输出", 0xFF64748B, 1);
+        } else {
+            const col: u32 = if (app.plugin_out_ok) 0xFFD1FAE5 else 0xFFFCA5A5;
+            drawWrappedLines(app, ob.x + 16, ob.y + 34, ob.w - 32, app.plugin_out[0..app.plugin_out_len], col, 1, 5);
+        }
+    }
+}
+
 fn modalButtonCount(kind: ModalKind) usize {
     return switch (kind) {
         .create, .config, .terminal, .filepick => 3,
         .network => 4,
-        .delete, .files, .prompt, .edit => 2,
+        .delete, .files, .prompt, .edit, .plugins => 2,
         else => 0,
     };
 }
@@ -6233,6 +6843,7 @@ fn modalButtonLabel(kind: ModalKind, idx: usize) []const u8 {
         .filepick => switch (idx) { 0 => "上级", 1 => "选择", else => "取消" },
         .prompt => if (idx == 0) "确定" else "取消",
         .edit => if (idx == 0) "保存" else "返回",
+        .plugins => if (idx == 0) "重新加载" else "关闭",
         else => "",
     };
 }
@@ -6277,6 +6888,9 @@ fn modalButtonClick(app: *App, bi: usize) void {
         .edit => {
             if (bi == 0) editorSave(app) else closeEditor(app);
         },
+        .plugins => {
+            if (bi == 0) pluginReload(app) else closeModal(app);
+        },
         else => {},
     }
 }
@@ -6295,6 +6909,7 @@ fn modalW(app: *const App) u32 {
         .terminal => 1120,
         .files, .filepick, .edit => 1040,
         .network => 1040,
+        .plugins => 1060,
         .create, .config => 900,
         .prompt => 640,
         else => 860,
@@ -6309,6 +6924,7 @@ fn modalH(app: *const App) u32 {
         .files => 760,
         .filepick => 740,
         .network => 760,
+        .plugins => 760,
         .edit => 800,
         .create, .config => 620,
         .prompt => 300,
@@ -6486,6 +7102,7 @@ fn modalTitle(app: *const App) []const u8 {
         .filepick => "选择 ISO 安装镜像",
         .prompt => app.prompt_title[0..app.prompt_title_len],
         .edit => "文本编辑器",
+        .plugins => "插件管理",
         else => "",
     };
 }
@@ -6947,6 +7564,8 @@ fn drawModal(app: *App) void {
                 }
             }
         }
+    } else if (app.modal == .plugins) {
+        drawPluginsModal(app, r, pad);
     } else if (app.modal == .edit) {
         const ar = editAreaRect(app);
         uiRect(app, ar.x, ar.y, ar.w, ar.h, 0xFF0B1020);
@@ -7086,6 +7705,11 @@ fn keyToChar(code: u16, shift: bool) ?u8 {
         c.KEY_5 => if (shift) '%' else '5', c.KEY_6 => if (shift) '^' else '6',
         c.KEY_7 => if (shift) '&' else '7', c.KEY_8 => if (shift) '*' else '8',
         c.KEY_9 => if (shift) '(' else '9', c.KEY_0 => if (shift) ')' else '0',
+        c.KEY_KP1 => '1', c.KEY_KP2 => '2', c.KEY_KP3 => '3', c.KEY_KP4 => '4',
+        c.KEY_KP5 => '5', c.KEY_KP6 => '6', c.KEY_KP7 => '7', c.KEY_KP8 => '8',
+        c.KEY_KP9 => '9', c.KEY_KP0 => '0', c.KEY_KPDOT => '.', c.KEY_KPCOMMA => ',',
+        c.KEY_KPSLASH => '/', c.KEY_KPASTERISK => '*', c.KEY_KPMINUS => '-',
+        c.KEY_KPPLUS => '+', c.KEY_KPEQUAL => '=',
         c.KEY_SPACE => ' ', c.KEY_DOT => if (shift) '>' else '.', c.KEY_SLASH => if (shift) '?' else '/',
         c.KEY_MINUS => if (shift) '_' else '-', c.KEY_EQUAL => if (shift) '+' else '=',
         c.KEY_SEMICOLON => if (shift) ':' else ';', c.KEY_APOSTROPHE => if (shift) '"' else '\'',
@@ -7123,6 +7747,15 @@ fn modalKeyEvent(app: *App, key: u32, value: i32) bool {
     }
     if (value != 1) return true;
 
+    if (app.modal == .plugins) {
+        if (key == c.KEY_ESC) {
+            closeModal(app);
+        } else if (key == c.KEY_F5 or key == c.KEY_R) {
+            pluginReload(app);
+        }
+        return true;
+    }
+
     if (app.modal == .terminal) {
         var seq: [16]u8 = undefined;
         const out: ?[]const u8 = blk: {
@@ -7133,7 +7766,7 @@ fn modalKeyEvent(app: *App, key: u32, value: i32) bool {
             if (key == c.KEY_ESC) break :blk "\x1b";
             if (key == c.KEY_ENTER or key == c.KEY_KPENTER) break :blk "\r";
             if (key == c.KEY_BACKSPACE) break :blk "\x7f";
-            if (key == c.KEY_TAB) break :blk "\t";
+            if (key == c.KEY_TAB) break :blk if (app.shift_down) "\x1b[Z" else "\t";
             if (key == c.KEY_UP) break :blk "\x1b[A";
             if (key == c.KEY_DOWN) break :blk "\x1b[B";
             if (key == c.KEY_RIGHT) break :blk "\x1b[C";
@@ -7143,6 +7776,20 @@ fn modalKeyEvent(app: *App, key: u32, value: i32) bool {
             if (key == c.KEY_PAGEUP) break :blk "\x1b[5~";
             if (key == c.KEY_PAGEDOWN) break :blk "\x1b[6~";
             if (key == c.KEY_DELETE) break :blk "\x1b[3~";
+            if (key == c.KEY_INSERT) break :blk "\x1b[2~";
+            if (key >= c.KEY_F1 and key <= c.KEY_F10) {
+                if (key <= c.KEY_F4) {
+                    seq[0] = 0x1b;
+                    seq[1] = 'O';
+                    seq[2] = @intCast('P' + (key - c.KEY_F1));
+                    break :blk seq[0..3];
+                }
+                const fn_num = key - c.KEY_F1 + 1;
+                const s = std.fmt.bufPrint(&seq, "\x1b[{d}~", .{if (fn_num <= 5) 15 + (fn_num - 5) else 17 + (fn_num - 6)}) catch "";
+                break :blk s;
+            }
+            if (key == c.KEY_F11) break :blk "\x1b[23~";
+            if (key == c.KEY_F12) break :blk "\x1b[24~";
             if (keyToChar(@intCast(key), app.shift_down)) |ch| {
                 seq[0] = ch;
                 break :blk seq[0..1];
@@ -7163,6 +7810,10 @@ fn modalKeyEvent(app: *App, key: u32, value: i32) bool {
             fileMoveSelection(app, -@as(i32, @intCast(fileVisibleRows(app))));
         } else if (key == c.KEY_PAGEDOWN) {
             fileMoveSelection(app, @intCast(fileVisibleRows(app)));
+        } else if (key == c.KEY_HOME) {
+            if (app.file_count > 0) fileMoveSelection(app, -@as(i32, @intCast(app.file_count)));
+        } else if (key == c.KEY_END) {
+            if (app.file_count > 0) fileMoveSelection(app, @intCast(app.file_count));
         } else if (key == c.KEY_ENTER or key == c.KEY_KPENTER) {
             fileActivate(app);
         } else if (key == c.KEY_BACKSPACE or key == c.KEY_LEFT) {
@@ -7344,6 +7995,7 @@ fn procCpuTicks() u64 {
 fn tick(ud: ?*anyopaque) callconv(.c) c_int {
     const app: *App = @ptrCast(@alignCast(ud.?));
     if (app.gpu) c.zgpu_poll();
+    pluginPoll(app);
     terminalTick(app);
     vmmPoll(app);
     refreshSysInfo(app, false);
@@ -7670,6 +8322,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Connect to the VMM control socket; slots are populated from its list response.
     vmmTryConnect(app);
+    pluginPoll(app);
     std.debug.print("zvmm: UI ready, run_dir={s}, output {d}x{d}, drm={s}, host_key={d}, autodetect={}, max_slots=9\n", .{
         opts.run_dir, app.cw, app.ch, if (app.drm != null) "yes" else "no", opts.host_key, opts.autodetect,
     });
@@ -7697,6 +8350,7 @@ pub fn main(init: std.process.Init) !void {
         _ = c.close(app.in_fds[k]);
     }
     if (app.vmm_fd >= 0) _ = c.close(app.vmm_fd);
+    pluginClose(app);
     for (0..9) |si| disconnectSlot(app, si);
     if (app.gpu) c.zgpu_shutdown();
     if (app.drm) |d| {

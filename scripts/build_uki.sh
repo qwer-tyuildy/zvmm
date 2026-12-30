@@ -15,7 +15,7 @@ KERNEL="${KERNEL:-/boot/vmlinuz-$KVER}"
 STUB="${STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 [ -f "$KERNEL" ] || { echo "missing kernel $KERNEL" >&2; exit 1; }
 [ -f "$STUB" ] || { echo "missing UKI stub $STUB (install systemd-boot-efi)" >&2; exit 1; }
-for b in zvmm zvmm-vmm zvmmctl zvmm-debugd; do
+for b in zvmm zvmm-vmm zvmmctl zvmm-debugd zvmm-plugind; do
     [ -x "$ROOT/zig-out/bin/$b" ] || { echo "build first: zig build -Drelease=true" >&2; exit 1; }
 done
 for t in ukify mksquashfs veritysetup cpio gzip zstd modprobe mkfs.vfat mmd mcopy; do
@@ -53,6 +53,7 @@ cp "$ROOT/zig-out/bin/zvmm" "$R/usr/bin/zvmm"
 cp "$ROOT/zig-out/bin/zvmm-vmm" "$R/usr/bin/zvmm-vmm"
 cp "$ROOT/zig-out/bin/zvmmctl" "$R/usr/bin/zvmmctl"
 cp "$ROOT/zig-out/bin/zvmm-debugd" "$R/usr/bin/zvmm-debugd"
+cp "$ROOT/zig-out/bin/zvmm-plugind" "$R/usr/bin/zvmm-plugind"
 cp /usr/bin/qemu-img "$R/usr/bin/qemu-img"
 # up2k file server (prebuilt static Zig binary); serves ZVMM_DATA/share as root
 # set UP2K_BIN to a prebuilt static up2k-server binary, or place it at cache/up2k-server
@@ -73,6 +74,10 @@ else
     exit 1
 fi
 cp "$ROOT/scripts/zvmm-update.sh" "$R/usr/bin/zvmm-update"
+if [ -d "$ROOT/scripts/plugin-examples" ]; then
+    mkdir -p "$R/usr/share/zvmm/plugin-examples"
+    cp -a "$ROOT/scripts/plugin-examples/." "$R/usr/share/zvmm/plugin-examples/"
+fi
 chmod +x "$R/usr/bin/zvmm-update"
 cp /usr/bin/dbus-daemon "$R/usr/bin/dbus-daemon"
 cp /usr/bin/qemu-system-x86_64 "$R/usr/bin/qemu-system-x86_64"
@@ -627,6 +632,14 @@ fi
 /usr/bin/zvmm-debugd --port 1234 > /run/zvmm-debugd.log 2>&1 &
 DEBUGD_PID=$!
 echo "APPLIANCE: debugd started on port 1234 pid=$DEBUGD_PID"
+# Dynamic plugin host: user-space plugins live on the persistent data disk.
+/bin/busybox mkdir -p /run/zvmm /mnt/appdata/plugins /mnt/appdata/logs/plugins 2>/dev/null || true
+/usr/bin/zvmm-plugind --plugins-dir /mnt/appdata/plugins --socket /run/zvmm/plugin.sock \
+    --log-dir /mnt/appdata/logs/plugins > /run/zvmm-plugind.log 2>&1 &
+PLUGIND_PID=$!
+echo "APPLIANCE: plugind started pid=$PLUGIND_PID"
+
+
 # up2k file server: disabled by default; started from UI (文件管理 -> 启动up2k-server)
 echo "APPLIANCE: up2k fileserver disabled by default (start from file manager)"
 # System D-Bus + Bluetooth daemon (for bluetoothctl/hciconfig) and wpa_supplicant runtime dir.
@@ -838,7 +851,7 @@ done
 # dm-verity modules
 : > "$I/modules.load"
 declare -A seen_i
-for m in dm-verity usb-storage uas nvme usbhid evdev; do
+for m in dm-verity usb-storage uas nvme usbhid evdev ahci nls_iso8859-1 nls_utf8; do
     while read -r kw path _rest; do
         [ "$kw" = "insmod" ] || continue
         [ -n "${seen_i[$path]:-}" ] && continue
@@ -869,14 +882,104 @@ cat > "$I/init" <<'INITRD'
 /bin/busybox mount -t tmpfs tmpfs /tmp 2>/dev/null
 exec >/dev/console 2>&1
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-echo "APPLIANCE: initramfs start: $(uname -a)"
+
+# ---- boot diagnostics configuration (from UKI cmdline) ----
+BOOTLOG_DEV=""
+BOOTLOG_PARTUUID=""
+BOOT_KEEPALIVE=0
+for tok in $(/bin/busybox cat /proc/cmdline); do
+    case "$tok" in
+        zvmm.bootlog_dev=*) BOOTLOG_DEV="${tok#zvmm.bootlog_dev=}" ;;
+        zvmm.bootlog_partuuid=*) BOOTLOG_PARTUUID="${tok#zvmm.bootlog_partuuid=}" ;;
+        zvmm.boot_keepalive=1) BOOT_KEEPALIVE=1 ;;
+    esac
+done
+
+BOOTLOG=""
+log_console() {
+    /bin/busybox printf '%s\n' "$*" > /dev/console 2>/dev/null || true
+    if [ -e /dev/tty0 ]; then
+        /bin/busybox printf '%s\n' "$*" > /dev/tty0 2>/dev/null || true
+    fi
+}
+log() {
+    log_console "$*"
+    if [ -n "$BOOTLOG" ]; then
+        /bin/busybox printf '%s\n' "$*" >> "$BOOTLOG" 2>/dev/null || true
+    fi
+}
+
+log_console "=== zvmm initramfs module load ==="
+MODLOG=""
 while read -r m; do
     [ -n "$m" ] || continue
-    /bin/busybox insmod "$m" 2>/dev/null || true
+    if /bin/busybox insmod "$m" 2>/dev/null; then
+        line="insmod ok $m"
+    else
+        line="insmod FAILED $m"
+    fi
+    log_console "$line"
+    MODLOG="$MODLOG$line
+"
 done < /modules.load
-echo "APPLIANCE: dm-verity modules loaded"
-mkdir -p /dev/mapper
+log_console "APPLIANCE: kernel/modules loaded (ahci/usb/nvme/dm-verity)"
+
+if [ -z "$BOOTLOG_DEV" ] && [ -n "$BOOTLOG_PARTUUID" ]; then
+    i=0
+    while [ $i -lt 100 ]; do
+        for u in /sys/class/block/*/uevent; do
+            if grep -q "^PARTUUID=$BOOTLOG_PARTUUID$" "$u" 2>/dev/null; then
+                d=${u%/uevent}
+                nn=${d##*/}
+                if [ -b "/dev/$nn" ]; then BOOTLOG_DEV="/dev/$nn"; break; fi
+            fi
+        done
+        [ -n "$BOOTLOG_DEV" ] && break
+        /bin/busybox sleep 0.1
+        i=$((i+1))
+    done
+fi
+if [ -n "$BOOTLOG_DEV" ]; then
+    /bin/busybox mkdir -p /mnt/bootlog 2>/dev/null || true
+    if /bin/busybox mount -t vfat -o rw "$BOOTLOG_DEV" /mnt/bootlog 2>/dev/null; then
+        /bin/busybox mkdir -p /mnt/bootlog/EFI/zvmm 2>/dev/null || true
+        if [ -f /mnt/bootlog/EFI/zvmm/boot.log ]; then
+            /bin/busybox cp /mnt/bootlog/EFI/zvmm/boot.log /mnt/bootlog/EFI/zvmm/boot.prev.log 2>/dev/null || true
+        fi
+        BOOTLOG=/mnt/bootlog/EFI/zvmm/boot.log
+        : > "$BOOTLOG" 2>/dev/null || true
+    fi
+fi
+
+log "=== zvmm initramfs boot log ==="
+if [ -n "$BOOTLOG" ]; then
+    log "log file: /EFI/zvmm/boot.log (ESP $BOOTLOG_DEV)"
+else
+    log "log file: unavailable (log ESP mount failed or not configured)"
+fi
+log "cmdline: $(/bin/busybox cat /proc/cmdline)"
+log "kernel: $(uname -a)"
+log "bootlog_dev=$BOOTLOG_DEV bootlog_partuuid=$BOOTLOG_PARTUUID keepalive=$BOOT_KEEPALIVE"
+log "module load:"
+log "$MODLOG"
+log "APPLIANCE: dm-verity modules loaded"
+/bin/busybox mkdir -p /dev/mapper
 [ -e /dev/mapper/control ] || /bin/busybox mknod /dev/mapper/control c 10 236 2>/dev/null || true
+
+log "--- candidate block partitions ---"
+for u in /sys/class/block/*/uevent; do
+    n=${u%/uevent}
+    n=${n##*/}
+    case "$n" in
+        loop*|ram*|dm-*) continue ;;
+    esac
+    pn=$(grep '^PARTNAME=' "$u" 2>/dev/null | sed 's/^PARTNAME=//')
+    pu=$(grep '^PARTUUID=' "$u" 2>/dev/null | sed 's/^PARTUUID=//')
+    if [ -n "$pn" ] || [ -n "$pu" ]; then
+        log "  /dev/$n PARTNAME=$pn PARTUUID=$pu"
+    fi
+done
+log "-------------------------------------"
 
 ROOT_DEV=""
 HASH_DEV=""
@@ -892,11 +995,29 @@ for tok in $(/bin/busybox cat /proc/cmdline); do
         zvmm.hash_offset=*) HASH_OFFSET="${tok#zvmm.hash_offset=}" ;;
     esac
 done
+log "root requested: partname=$ROOT_PARTNAME root_dev=$ROOT_DEV hash_dev=$HASH_DEV hash_offset=$HASH_OFFSET expected_hash=$ROOT_HASH"
 
 verity_fail() {
-    echo "APPLIANCE: $1"
-    echo "APPLIANCE_VERITY_FAIL"
+    log ""
+    log "=============================================="
+    log "APPLIANCE BOOT FAILED"
+    log "错误原因: $1"
+    log "root_partname=$ROOT_PARTNAME"
+    log "selected_root_dev=$ROOT_DEV hash_dev=$HASH_DEV"
+    log "expected_root_hash=$ROOT_HASH hash_offset=$HASH_OFFSET"
+    log "cmdline: $(/bin/busybox cat /proc/cmdline)"
+    if [ -n "$BOOTLOG" ]; then
+        log "启动日志已保存到启动盘 ESP: /EFI/zvmm/boot.log"
+    else
+        log "日志分区未挂载，错误仅显示在当前控制台"
+    fi
+    log "=============================================="
     /bin/busybox sync
+    if [ "$BOOT_KEEPALIVE" = "1" ]; then
+        log "系统保持运行（不自动关机），便于查看屏幕/日志；请手动断电或重启。"
+        while true; do /bin/busybox sleep 3600; done
+    fi
+    log "APPLIANCE_VERITY_FAIL"
     /bin/busybox poweroff -f
     while true; do /bin/busybox sleep 1; done
 }
@@ -904,13 +1025,19 @@ verity_fail() {
 
 # Locate root partition: explicit zvmm.root_dev (tests) or GPT partition name.
 if [ -z "$ROOT_DEV" ]; then
+    MATCHES=0
     i=0
     while [ $i -lt 150 ]; do
         for u in /sys/class/block/*/uevent; do
             if grep -q "^PARTNAME=$ROOT_PARTNAME$" "$u" 2>/dev/null; then
                 d=${u%/uevent}
                 nn=${d##*/}
-                if [ -b "/dev/$nn" ]; then ROOT_DEV="/dev/$nn"; HASH_DEV="/dev/$nn"; break; fi
+                if [ -b "/dev/$nn" ]; then
+                    MATCHES=$((MATCHES+1))
+                    pu=$(grep '^PARTUUID=' "$u" 2>/dev/null | sed 's/^PARTUUID=//')
+                    log "root candidate #$MATCHES: /dev/$nn (PARTNAME=$ROOT_PARTNAME PARTUUID=$pu)"
+                    if [ -z "$ROOT_DEV" ]; then ROOT_DEV="/dev/$nn"; HASH_DEV="/dev/$nn"; fi
+                fi
             fi
         done
         [ -n "$ROOT_DEV" ] && break
@@ -918,53 +1045,74 @@ if [ -z "$ROOT_DEV" ]; then
         i=$((i+1))
     done
     [ -n "$ROOT_DEV" ] || verity_fail "root partition $ROOT_PARTNAME not found"
+    if [ "$MATCHES" -gt 1 ]; then
+        log "WARNING: found $MATCHES partitions named $ROOT_PARTNAME; using first: $ROOT_DEV"
+    fi
 fi
 [ -n "$HASH_DEV" ] || HASH_DEV="$ROOT_DEV"
-echo "APPLIANCE: verity root_dev=$ROOT_DEV hash_dev=$HASH_DEV hash_offset=$HASH_OFFSET part=$ROOT_PARTNAME"
+log "APPLIANCE: verity root_dev=$ROOT_DEV hash_dev=$HASH_DEV hash_offset=$HASH_OFFSET part=$ROOT_PARTNAME"
 i=0
 while [ $i -lt 100 ]; do
     [ -b "$ROOT_DEV" ] && [ -b "$HASH_DEV" ] && break
     /bin/busybox sleep 0.1
     i=$((i+1))
 done
-[ -b "$ROOT_DEV" ] && [ -b "$HASH_DEV" ] || verity_fail "root/hash device not found"
+[ -b "$ROOT_DEV" ] && [ -b "$HASH_DEV" ] || verity_fail "root/hash device not found ($ROOT_DEV / $HASH_DEV)"
 
 if [ "$HASH_OFFSET" != "0" ]; then
-    echo "APPLIANCE: verity verify start (root_hash=$ROOT_HASH hash_offset=$HASH_OFFSET)"
-    if /usr/sbin/veritysetup verify --hash-offset="$HASH_OFFSET" "$ROOT_DEV" "$HASH_DEV" "$ROOT_HASH"; then
-        echo "APPLIANCE: verity verify OK"
+    log "APPLIANCE: verity verify start (root_hash=$ROOT_HASH hash_offset=$HASH_OFFSET)"
+    VERIFY_OUT=$(/usr/sbin/veritysetup verify --hash-offset="$HASH_OFFSET" "$ROOT_DEV" "$HASH_DEV" "$ROOT_HASH" 2>&1)
+    VERIFY_RC=$?
+    [ -n "$VERIFY_OUT" ] && log "$VERIFY_OUT"
+    if [ $VERIFY_RC -eq 0 ]; then
+        log "APPLIANCE: verity verify OK"
     else
-        verity_fail "verity verify FAILED (rootfs tampered or hash mismatch)"
+        verity_fail "verity verify FAILED (exit=$VERIFY_RC, device=$ROOT_DEV, expected_hash=$ROOT_HASH, hash_offset=$HASH_OFFSET)"
     fi
-    if ! /usr/sbin/veritysetup open --hash-offset="$HASH_OFFSET" "$ROOT_DEV" rootfs "$HASH_DEV" "$ROOT_HASH"; then
-        verity_fail "verity open failed"
+    OPEN_OUT=$(/usr/sbin/veritysetup open --hash-offset="$HASH_OFFSET" "$ROOT_DEV" rootfs "$HASH_DEV" "$ROOT_HASH" 2>&1)
+    OPEN_RC=$?
+    [ -n "$OPEN_OUT" ] && log "$OPEN_OUT"
+    if [ $OPEN_RC -ne 0 ]; then
+        verity_fail "verity open failed (exit=$OPEN_RC)"
     fi
 else
-    echo "APPLIANCE: verity verify start (root_hash=$ROOT_HASH)"
-    if /usr/sbin/veritysetup verify "$ROOT_DEV" "$HASH_DEV" "$ROOT_HASH"; then
-        echo "APPLIANCE: verity verify OK"
+    log "APPLIANCE: verity verify start (root_hash=$ROOT_HASH)"
+    VERIFY_OUT=$(/usr/sbin/veritysetup verify "$ROOT_DEV" "$HASH_DEV" "$ROOT_HASH" 2>&1)
+    VERIFY_RC=$?
+    [ -n "$VERIFY_OUT" ] && log "$VERIFY_OUT"
+    if [ $VERIFY_RC -eq 0 ]; then
+        log "APPLIANCE: verity verify OK"
     else
-        verity_fail "verity verify FAILED (rootfs tampered or hash mismatch)"
+        verity_fail "verity verify FAILED (exit=$VERIFY_RC, device=$ROOT_DEV, expected_hash=$ROOT_HASH)"
     fi
-    if ! /usr/sbin/veritysetup open "$ROOT_DEV" rootfs "$HASH_DEV" "$ROOT_HASH"; then
-        verity_fail "verity open failed"
+    OPEN_OUT=$(/usr/sbin/veritysetup open "$ROOT_DEV" rootfs "$HASH_DEV" "$ROOT_HASH" 2>&1)
+    OPEN_RC=$?
+    [ -n "$OPEN_OUT" ] && log "$OPEN_OUT"
+    if [ $OPEN_RC -ne 0 ]; then
+        verity_fail "verity open failed (exit=$OPEN_RC)"
     fi
 fi
 if [ ! -b /dev/mapper/rootfs ] && [ -r /sys/block/dm-0/dev ]; then
     dmdev=$(/bin/busybox cat /sys/block/dm-0/dev)
     /bin/busybox mknod /dev/mapper/rootfs b "${dmdev%:*}" "${dmdev#*:}" 2>/dev/null || true
 fi
-echo "APPLIANCE: dm-verity device ready"
-mkdir -p /root
-if ! /bin/busybox mount -t squashfs -o ro /dev/mapper/rootfs /root; then
-    verity_fail "mount verity rootfs failed"
+log "APPLIANCE: dm-verity device ready"
+/bin/busybox mkdir -p /root
+MOUNT_OUT=$(/bin/busybox mount -t squashfs -o ro /dev/mapper/rootfs /root 2>&1)
+MOUNT_RC=$?
+[ -n "$MOUNT_OUT" ] && log "$MOUNT_OUT"
+if [ $MOUNT_RC -ne 0 ]; then
+    verity_fail "mount verity rootfs failed (exit=$MOUNT_RC)"
 fi
-echo "APPLIANCE: verity rootfs mounted (squashfs, read-only)"
-mkdir -p /root/proc /root/sys /root/dev /root/run /root/tmp /root/out /root/mnt
+log "APPLIANCE: verity rootfs mounted (squashfs, read-only)"
+/bin/busybox mkdir -p /root/proc /root/sys /root/dev /root/run /root/tmp /root/out /root/mnt
 /bin/busybox mount --move /proc /root/proc
 /bin/busybox mount --move /sys /root/sys
 /bin/busybox mount --move /dev /root/dev
 /bin/busybox mount --move /run /root/run
+log "APPLIANCE: initramfs boot OK, handing off to /sbin/init"
+/bin/busybox sync
+if [ -n "$BOOTLOG" ]; then /bin/busybox umount /mnt/bootlog 2>/dev/null || true; fi
 exec /bin/busybox chroot /root /sbin/init
 INITRD
 chmod +x "$I/init"
