@@ -33,6 +33,7 @@ extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
 extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+extern "c" fn setpgid(pid: c_int, pgid: c_int) c_int;
 extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn signal(signum: c_int, handler: usize) usize;
@@ -83,7 +84,7 @@ const POLLHUP: c_short = 16;
 const SIGKILL: c_int = 9;
 const SIGPIPE: c_int = 13;
 const CLOCK_MONOTONIC: c_int = 1;
-const HOST_VERSION = "v51";
+const HOST_VERSION = "v60";
 const MAX_PLUGINS: usize = 24;
 const MAX_BUTTONS: usize = 6;
 const MAX_MANIFEST: usize = 65536;
@@ -128,6 +129,11 @@ const Plugin = struct {
     status: PluginStatus = .failed,
     err_msg: [160]u8 = @splat(0),
     err_len: usize = 0,
+    ui_enabled: bool = false,
+    ui_title: [80]u8 = @splat(0),
+    ui_title_len: usize = 0,
+    ui_width: u32 = 760,
+    ui_height: u32 = 540,
 };
 
 var g_plugins: [MAX_PLUGINS]Plugin = undefined;
@@ -206,8 +212,34 @@ fn sanitize(dst: []u8, src: []const u8) []const u8 {
     return dst[0..n];
 }
 
+fn validPluginId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 40) return false;
+    if (s[0] == '.' or s[0] == '-') return false;
+    for (s) |ch| {
+        if (!((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.')) return false;
+    }
+    return !std.mem.eql(u8, s, ".") and !std.mem.eql(u8, s, "..");
+}
+
+fn validPluginEntry(s: []const u8) bool {
+    if (s.len == 0 or s.len > 120) return false;
+    if (s[0] == '/' or std.mem.indexOfScalar(u8, s, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        for (seg) |ch| {
+            if (!((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.')) return false;
+        }
+    }
+    return true;
+}
+
 fn parseManifest(p: *Plugin, text: []const u8) void {
     p.button_count = 0;
+    p.ui_enabled = false;
+    p.ui_title_len = 0;
+    p.ui_width = 760;
+    p.ui_height = 540;
     p.entry_len = 0;
     copyStr(&p.entry, &p.entry_len, "bin/run.sh");
     copyStr(&p.category, &p.category_len, "工具");
@@ -217,12 +249,14 @@ fn parseManifest(p: *Plugin, text: []const u8) void {
     var api_ok = true;
     var min_host_ok = true;
     var cur_button: ?usize = null;
+    var in_ui = false;
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         var ln = trimSpace(raw);
         if (ln.len == 0 or ln[0] == '#') continue;
         if (std.mem.startsWith(u8, ln, "[[")) {
+            in_ui = false;
             if (std.mem.startsWith(u8, ln, "[[button]]") and p.button_count < MAX_BUTTONS) {
                 p.buttons[p.button_count] = .{};
                 cur_button = p.button_count;
@@ -234,6 +268,8 @@ fn parseManifest(p: *Plugin, text: []const u8) void {
         }
         if (ln[0] == '[') {
             cur_button = null;
+            in_ui = std.mem.eql(u8, ln, "[ui]");
+            if (in_ui) p.ui_enabled = true;
             continue;
         }
         const eq = std.mem.indexOfScalar(u8, ln, '=') orelse continue;
@@ -249,21 +285,28 @@ fn parseManifest(p: *Plugin, text: []const u8) void {
             if (std.mem.eql(u8, key, "id")) copyStr(&b.id, &b.id_len, val) else if (std.mem.eql(u8, key, "label")) copyStr(&b.label, &b.label_len, val) else if (std.mem.eql(u8, key, "style")) copyStr(&b.style, &b.style_len, val);
             continue;
         }
+        if (in_ui) {
+            if (std.mem.eql(u8, key, "title")) copyStr(&p.ui_title, &p.ui_title_len, val)
+            else if (std.mem.eql(u8, key, "width")) p.ui_width = std.fmt.parseInt(u32, val, 10) catch 760
+            else if (std.mem.eql(u8, key, "height")) p.ui_height = std.fmt.parseInt(u32, val, 10) catch 540;
+            continue;
+        }
         if (std.mem.eql(u8, key, "id")) copyStr(&p.id, &p.id_len, val) else if (std.mem.eql(u8, key, "name")) copyStr(&p.name, &p.name_len, val) else if (std.mem.eql(u8, key, "version")) copyStr(&p.version, &p.version_len, val) else if (std.mem.eql(u8, key, "entry")) copyStr(&p.entry, &p.entry_len, val) else if (std.mem.eql(u8, key, "category")) copyStr(&p.category, &p.category_len, val) else if (std.mem.eql(u8, key, "icon")) copyStr(&p.icon, &p.icon_len, val) else if (std.mem.eql(u8, key, "description")) copyStr(&p.desc, &p.desc_len, val) else if (std.mem.eql(u8, key, "enabled")) {
             manifest_enabled = !(std.mem.eql(u8, val, "false") or std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "no"));
         } else if (std.mem.eql(u8, key, "api")) {
             const api = std.fmt.parseInt(u32, val, 10) catch 0;
-            api_ok = api == 1;
+            api_ok = api == 1 or api == 2;
         } else if (std.mem.eql(u8, key, "min_host")) {
             if (val.len >= 2 and (val[0] == 'v' or val[0] == 'V')) {
                 const num = std.fmt.parseInt(u32, val[1..], 10) catch 0;
-                if (num > 51) min_host_ok = false;
+                if (num > 60) min_host_ok = false;
             }
         }
     }
     if (p.id_len == 0) copyStr(&p.id, &p.id_len, strOf(&p.dir, p.dir_len));
     if (p.name_len == 0) copyStr(&p.name, &p.name_len, strOf(&p.id, p.id_len));
-    if (p.button_count == 0) {
+    if (p.ui_title_len == 0) copyStr(&p.ui_title, &p.ui_title_len, strOf(&p.name, p.name_len));
+    if (p.button_count == 0 and !p.ui_enabled) {
         p.buttons[0] = .{};
         copyStr(&p.buttons[0].id, &p.buttons[0].id_len, "run");
         copyStr(&p.buttons[0].label, &p.buttons[0].label_len, "运行");
@@ -277,12 +320,22 @@ fn parseManifest(p: *Plugin, text: []const u8) void {
     }
     if (!api_ok) {
         p.status = .failed;
-        copyStr(&p.err_msg, &p.err_len, "不兼容的插件 API（需要 api=1）");
+        copyStr(&p.err_msg, &p.err_len, "不兼容的插件 API（需要 api=1 或 2）");
         return;
     }
     if (!min_host_ok) {
         p.status = .failed;
         copyStr(&p.err_msg, &p.err_len, "需要更高版本的系统");
+        return;
+    }
+    if (!validPluginId(strOf(&p.id, p.id_len))) {
+        p.status = .failed;
+        copyStr(&p.err_msg, &p.err_len, "插件 ID 非法（仅允许字母/数字/._-）");
+        return;
+    }
+    if (!validPluginEntry(strOf(&p.entry, p.entry_len))) {
+        p.status = .failed;
+        copyStr(&p.err_msg, &p.err_len, "入口路径非法（禁止绝对路径和 ..）");
         return;
     }
     if (!manifest_enabled) {
@@ -394,7 +447,15 @@ fn writeList(fd: c_int) void {
     const n = scanPlugins();
     _ = writeAll(fd, "ok\n");
     for (g_plugins[0..n]) |*p| {
-        var clean: [256]u8 = undefined;
+        var c_id: [64]u8 = undefined;
+        var c_name: [240]u8 = undefined;
+        var c_ver: [48]u8 = undefined;
+        var c_cat: [80]u8 = undefined;
+        var c_icon: [48]u8 = undefined;
+        var c_desc: [500]u8 = undefined;
+        var c_err: [300]u8 = undefined;
+        var c_title: [160]u8 = undefined;
+        var c_entry: [160]u8 = undefined;
         var bbuf: [600]u8 = undefined;
         var blen: usize = 0;
         for (0..p.button_count) |bi| {
@@ -413,18 +474,23 @@ fn writeList(fd: c_int) void {
             .disabled => "disabled",
             .failed => "error",
         };
-        const err_s = if (p.status == .ready) "" else sanitizeLine(&clean, strOf(&p.err_msg, p.err_len));
+        const err_s = if (p.status == .ready) "" else sanitize(&c_err, strOf(&p.err_msg, p.err_len));
         var line: [2048]u8 = undefined;
-        const msg = std.fmt.bufPrint(&line, "PLUGIN|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n", .{
-            strOf(&p.id, p.id_len),
-            strOf(&p.name, p.name_len),
-            strOf(&p.version, p.version_len),
+        const msg = std.fmt.bufPrint(&line, "PLUGIN|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{d}|{s}|{d}|{d}|{s}\n", .{
+            sanitize(&c_id, strOf(&p.id, p.id_len)),
+            sanitize(&c_name, strOf(&p.name, p.name_len)),
+            sanitize(&c_ver, strOf(&p.version, p.version_len)),
             status,
-            strOf(&p.category, p.category_len),
-            strOf(&p.icon, p.icon_len),
+            sanitize(&c_cat, strOf(&p.category, p.category_len)),
+            sanitize(&c_icon, strOf(&p.icon, p.icon_len)),
             bbuf[0..blen],
-            strOf(&p.desc, p.desc_len),
+            sanitize(&c_desc, strOf(&p.desc, p.desc_len)),
             err_s,
+            @intFromBool(p.ui_enabled),
+            sanitize(&c_title, strOf(&p.ui_title, p.ui_title_len)),
+            p.ui_width,
+            p.ui_height,
+            sanitize(&c_entry, strOf(&p.entry, p.entry_len)),
         }) catch continue;
         _ = writeAll(fd, msg);
     }
@@ -506,6 +572,7 @@ fn runAction(fd: c_int, id: []const u8, action: []const u8) void {
         return;
     }
     if (pid == 0) {
+        _ = setpgid(0, 0);
         _ = dup2(in_fds[0], 0);
         _ = dup2(out_fds[1], 1);
         _ = dup2(out_fds[1], 2);
@@ -513,13 +580,15 @@ fn runAction(fd: c_int, id: []const u8, action: []const u8) void {
         _ = close(in_fds[1]);
         _ = close(out_fds[0]);
         _ = close(out_fds[1]);
+        var cfd: c_int = 3;
+        while (cfd < 1024) : (cfd += 1) _ = close(cfd);
         _ = chdir(cstr(pdir[0 .. pds.len + 1]));
         var argv = [_:null]?[*:0]const u8{ @ptrCast(epath[0 .. eps.len + 1].ptr), null };
         var envp = [_:null]?[*:0]const u8{
             "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
             "HOME=/tmp",
             "TERM=linux",
-            "ZVMM_HOST_VERSION=v51",
+            "ZVMM_HOST_VERSION=v60",
             @ptrCast(env_id[0 .. eid_s.len + 1].ptr),
             @ptrCast(env_action[0 .. ea_s.len + 1].ptr),
             @ptrCast(env_dir[0 .. ed_s.len + 1].ptr),
@@ -549,6 +618,7 @@ fn runAction(fd: c_int, id: []const u8, action: []const u8) void {
         const remain = deadline - nowMs();
         if (remain <= 0) {
             timed_out = true;
+            _ = kill(-pid, SIGKILL);
             _ = kill(pid, SIGKILL);
             break;
         }
@@ -570,6 +640,8 @@ fn runAction(fd: c_int, id: []const u8, action: []const u8) void {
     _ = close(out_fds[0]);
     var status: c_int = 0;
     _ = waitpid(pid, &status, 0);
+    // Reap/terminate any background descendants left in the plugin process group.
+    _ = kill(-pid, SIGKILL);
     const exit_code: i32 = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
 
     // Persist recent action output in the plugin log.

@@ -222,9 +222,25 @@ const PluginInfo = struct {
     err_len: usize = 0,
     buttons: [6]PluginButtonInfo = @splat(PluginButtonInfo{}),
     button_count: usize = 0,
+    ui_enabled: bool = false,
+    ui_title: [80]u8 = @splat(0),
+    ui_title_len: usize = 0,
+    ui_width: u32 = 760,
+    ui_height: u32 = 540,
+    entry: [80]u8 = @splat(0),
+    entry_len: usize = 0,
 };
 
 const PluginReq = enum { none, list, run, reload, manage };
+const PluginUiHit = struct {
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    kind: u8 = 0, // 1=button 2=input 3=checkbox 4=list item
+    id: [48]u8 = @splat(0),
+    id_len: usize = 0,
+    val: [160]u8 = @splat(0),
+    val_len: usize = 0,
+    bool_val: bool = false,
+};
 
 const App = struct {
     arena: std.mem.Allocator,
@@ -280,6 +296,13 @@ const App = struct {
     in_paths: [16]?[]const u8 = @splat(null),
     in_count: usize = 0,
     key_log_count: u32 = 0,
+    input_mon: bool = false,
+    cur_input_path: []const u8 = "",
+    mon_count: u32 = 0,
+    cur_input_kind: u8 = 0,
+    in_kinds: [16]u8 = @splat(0),
+    guest_abs_pending: bool = false,
+    guest_abs_last_ms: i64 = 0,
     // UI chrome: sidebar system info + context menu + double-click
     sys_last_ms: i64 = 0,
     sys_prev_cpu_total: u64 = 0,
@@ -409,12 +432,41 @@ const App = struct {
     plugin_busy: bool = false,
     plugin_busy_text: [128]u8 = @splat(0),
     plugin_busy_text_len: usize = 0,
+    // plugin UI window/session
+    plugin_ui_in_fd: c_int = -1,
+    plugin_ui_out_fd: c_int = -1,
+    plugin_ui_pid: c_int = -1,
+    plugin_ui_id: [48]u8 = @splat(0),
+    plugin_ui_id_len: usize = 0,
+    plugin_ui_title: [80]u8 = @splat(0),
+    plugin_ui_title_len: usize = 0,
+    plugin_ui_w: u32 = 760,
+    plugin_ui_h: u32 = 540,
+    plugin_ui_buf: [65536]u8 = @splat(0),
+    plugin_ui_len: usize = 0,
+    plugin_ui_arena: std.heap.ArenaAllocator = undefined,
+    plugin_ui_root: ?std.json.Value = null,
+    plugin_ui_msg: [200]u8 = @splat(0),
+    plugin_ui_msg_len: usize = 0,
+    plugin_ui_msg_err: bool = false,
+    plugin_ui_hits: [96]PluginUiHit = undefined,
+    plugin_ui_hit_count: usize = 0,
+    plugin_ui_editing: bool = false,
+    plugin_ui_edit_id: [48]u8 = @splat(0),
+    plugin_ui_edit_id_len: usize = 0,
+    plugin_ui_edit_buf: [256]u8 = @splat(0),
+    plugin_ui_edit_len: usize = 0,
+    plugin_ui_scroll: i32 = 0,
+    plugin_ui_last_poll_ms: i64 = 0,
+    plugin_ui_term_id: [48]u8 = @splat(0),
+    plugin_ui_term_id_len: usize = 0,
+    pui_clip: ?Rect = null,
 };
 
 const MenuAction = enum { fullscreen, flip_x, flip_y, start, stop, reset, config, snapshot, restore_snap, clone_vm, export_vm, delete_vm, cancel };
 const MENU_MAX_ITEMS: usize = 14;
 const MenuItem = struct { action: MenuAction, label: []const u8 };
-const ModalKind = enum { none, create, config, delete, network, terminal, files, filepick, prompt, edit, plugins };
+const ModalKind = enum { none, create, config, delete, network, terminal, files, filepick, prompt, edit, plugins, plugin_ui };
 const MAX_MODAL_FIELDS = 12;
 const ModalField = struct { label: []const u8, value: [128]u8 = @splat(0), len: usize = 0 };
 const FileEntry = struct { name: [160]u8 = @splat(0), name_len: usize = 0, is_dir: bool = false, size: u64 = 0 };
@@ -608,19 +660,6 @@ fn setPixel(buf: []u8, w: u32, h: u32, x: i32, y: i32, color: u32) void {
     buf[off + 3] = @intCast((color >> 24) & 0xFF);
 }
 
-fn gridHoverUsesGuestCompositedCursor(app: *App) bool {
-    if (app.layout_focus or app.modal != .none or app.menu_open) return false;
-    if (!guestCursorOnScreen(app, app.focused)) return false;
-    const vm = &app.vms[app.focused];
-    if (vm.overlay_cursor) return false;
-    // VioGpuDod parks the hardware sprite at (0,0) while DWM composites a
-    // software cursor into the guest framebuffer.  In grid mode that cursor
-    // is already visible inside the tile, so drawing the host arrow too
-    // produces two pointers chasing each other.  Hide the host arrow while
-    // the pointer is forwarded over this VM tile.
-    return vm.cursor_defined;
-}
-
 fn displayOverlayCursorActive(app: *App) bool {
     if (!app.layout_focus or app.modal != .none or app.menu_open) return false;
     if (app.focused >= app.count) return false;
@@ -633,7 +672,6 @@ fn drawCursor(app: *App) void {
         return;
     }
     if (app.layout_focus and app.modal == .none and !app.menu_open and !displayOverlayCursorActive(app)) return;
-    if (gridHoverUsesGuestCompositedCursor(app)) return;
     const s: i32 = 2;
     for (cursor_bitmap, 0..) |row, oy| {
         var ox: u32 = 0;
@@ -1089,7 +1127,7 @@ fn sidebarButtonTop(app: *const App) u32 {
 }
 
 const SidebarLayout = struct {
-    rects: [10]Rect,
+    rects: [11]Rect,
     vm_head_y: u32,
     sys_head_y: u32,
     tools_head_y: u32,
@@ -1120,11 +1158,12 @@ fn sidebarLayout(app: *const App) SidebarLayout {
     out.rects[5] = .{ .x = x0 + col2 + gap, .y = y, .w = col2, .h = bh };
     y += bh + grp_gap;
 
-    // 系统：重启/关机
+    // 系统：重启系统 / 关机 / 重启 UI
     out.sys_head_y = y;
     y += head_h;
-    out.rects[3] = .{ .x = x0, .y = y, .w = col2, .h = bh };
-    out.rects[4] = .{ .x = x0 + col2 + gap, .y = y, .w = col2, .h = bh };
+    out.rects[3] = .{ .x = x0, .y = y, .w = col3, .h = bh };
+    out.rects[4] = .{ .x = x0 + col3 + gap, .y = y, .w = col3, .h = bh };
+    out.rects[10] = .{ .x = x0 + 2 * (col3 + gap), .y = y, .w = col3, .h = bh };
     y += bh + grp_gap;
 
     // 工具：网络/终端/文件
@@ -1142,13 +1181,13 @@ fn sidebarLayout(app: *const App) SidebarLayout {
 }
 
 fn sidebarButtonRect(app: *const App, idx: usize) Rect {
-    if (idx >= 10) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    if (idx >= 11) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     return sidebarLayout(app).rects[idx];
 }
 
 fn sidebarButtonAt(app: *const App, x: i32, y: i32) ?usize {
     const lay = sidebarLayout(app);
-    for (0..10) |i| {
+    for (0..11) |i| {
         if (pointerInRect(lay.rects[i], x, y)) return i;
     }
     return null;
@@ -1166,6 +1205,7 @@ fn sidebarButtonLabel(idx: usize) []const u8 {
         7 => "终端",
         8 => "文件",
         9 => "插件",
+        10 => "重启UI",
         else => "",
     };
 }
@@ -1182,6 +1222,7 @@ fn sidebarButtonAccent(idx: usize) u32 {
         7 => 0xFF34D399,
         8 => 0xFFFBBF24,
         9 => 0xFFF472B6,
+        10 => 0xFF0EA5E9,
         else => 0xFF94A3B8,
     };
 }
@@ -1262,6 +1303,18 @@ fn drawSidebarIcon(app: *App, idx: usize, x: u32, y: u32, color: u32) void {
             uiRect(app, x + 13, y + 7, 2, 4, color);
             uiRect(app, x + 6, y + 7, 4, 4, 0xFF1B2432);
         },
+        10 => {
+            // UI window + refresh arrow
+            uiRect(app, x + 2, y + 2, 12, 1, color);
+            uiRect(app, x + 2, y + 12, 12, 1, color);
+            uiRect(app, x + 2, y + 2, 1, 11, color);
+            uiRect(app, x + 13, y + 2, 1, 11, color);
+            uiRect(app, x + 4, y + 5, 5, 2, color);
+            uiRect(app, x + 4, y + 8, 3, 2, color);
+            uiRect(app, x + 10, y + 6, 2, 4, color);
+            uiRect(app, x + 8, y + 4, 3, 1, color);
+            uiRect(app, x + 8, y + 10, 3, 1, color);
+        },
         else => {},
     }
 }
@@ -1303,20 +1356,29 @@ fn handleSidebarButton(app: *App, idx: usize) void {
             openCreateModal(app);
         },
         6 => {
-            std.debug.print("ui: sidebar NETWORK\n", .{});
-            openNetworkModal(app);
+            std.debug.print("ui: sidebar NETWORK plugin\n", .{});
+            openPluginUiById(app, "network");
         },
         7 => {
-            std.debug.print("ui: sidebar TERMINAL\n", .{});
-            openTerminalModal(app);
+            std.debug.print("ui: sidebar TERMINAL plugin\n", .{});
+            openPluginUiById(app, "terminal");
         },
         8 => {
-            std.debug.print("ui: sidebar FILES\n", .{});
-            openFileModal(app, "/mnt/appdata", .files, .none, 0);
+            std.debug.print("ui: sidebar FILES plugin\n", .{});
+            openPluginUiById(app, "files");
         },
         9 => {
             std.debug.print("ui: sidebar PLUGINS\n", .{});
             openPluginsModal(app);
+        },
+        10 => {
+            std.debug.print("ui: sidebar RESTART UI\n", .{});
+            if (app.modal != .none) closeModal(app);
+            if (app.plugin_fd >= 0) {
+                _ = c.close(app.plugin_fd);
+                app.plugin_fd = -1;
+            }
+            c.zmain_quit();
         },
         else => {},
     }
@@ -1433,7 +1495,7 @@ fn drawSidebarCommon(app: *App) void {
     drawSidebarSection(app, tx, lay.tools_head_y, sw - 2 * pad, "工具");
 
     // action buttons
-    for (0..10) |i| {
+    for (0..11) |i| {
         const r = lay.rects[i];
         const hover = pointerInRect(r, app.ptr_x, app.ptr_y);
         const accent = sidebarButtonAccent(i);
@@ -2257,8 +2319,33 @@ fn writePpm(path_z: [*:0]const u8, canvas: []const u8, w: u32, h: u32) void {
 
 // ---------- QEMU display listener callbacks ----------
 
+/// In fullscreen mode only the focused VM's display is accepted; background
+/// VM frames/mouse/cursor events are discarded before any pixel copy/upload.
+fn slotDisplayAccepted(vm: *const Slot) bool {
+    const app = g_app orelse return true;
+    return !app.layout_focus or vm.index == app.focused;
+}
+
+fn slotGuestCursorAccepted(vm: *const Slot) bool {
+    const app = g_app orelse return false;
+    // 3x3 grid: never accept guest pointer/cursor events; only the grid
+    // pointer exists.  Fullscreen: only the focused guest's pointer.
+    return app.layout_focus and vm.index == app.focused;
+}
+
+fn syncDisplayAccept(app: *App) void {
+    for (0..app.count) |i| {
+        const d = app.vms[i].display orelse continue;
+        const frame_ok: c_int = if (!app.layout_focus or i == app.focused) 1 else 0;
+        const cursor_ok: c_int = if (app.layout_focus and i == app.focused) 1 else 0;
+        c.zdisplay_set_accept(d, frame_ok);
+        c.zdisplay_set_cursor_accept(d, cursor_ok);
+    }
+}
+
 fn onScanout(ud: ?*anyopaque, width: u32, height: u32, stride: u32, fmt: u32, data: [*c]const u8, len: usize) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotDisplayAccepted(vm)) return;
     // 2D scanout takes over from a previously imported GL dmabuf
     if (vm.dmabuf) releaseDmabuf(vm);
     const need: usize = @as(usize, stride) * @as(usize, height);
@@ -2296,6 +2383,7 @@ fn onScanout(ud: ?*anyopaque, width: u32, height: u32, stride: u32, fmt: u32, da
 
 fn onUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32, stride: u32, fmt: u32, data: [*c]const u8, len: usize) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotDisplayAccepted(vm)) return;
     if (!vm.has_frame or vm.pixels == null or data == null or len == 0) return;
     if (width <= 0 or height <= 0) return;
     const bits: u32 = (fmt >> 24) & 0xFF;
@@ -2335,9 +2423,13 @@ fn onUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32, stride: u3
 
 fn noteFrameUpdate(vm: *Slot) void {
     const t = nowMs();
-    if (vm.cursor_park_seen and vm.cursor_on and vm.last_upd_ms != 0 and t - vm.last_upd_ms < 250) {
-        // Framebuffer keeps updating while a nonzero hw cursor event is
-        // pending: DWM owns the real (software) cursor, hide the hw sprite.
+    if (vm.cursor_park_seen) {
+        // Once the guest driver has parked its hardware sprite at (0,0), the
+        // framebuffer owns the real software cursor for the rest of this
+        // fullscreen session.  Keep the hw sprite suppressed permanently;
+        // toggling it based on frame-update timing made the cursor alternate
+        // between the DWM software cursor and a stale hw overlay (visible as
+        // shaking/jumping when motion paused briefly).
         vm.cursor_soft = true;
     }
     vm.prev_upd_ms = vm.last_upd_ms;
@@ -2372,6 +2464,7 @@ fn onDmabuf(ud: ?*anyopaque, fd: c_int, width: u32, height: u32, stride: u32, fo
     const app = g_app orelse return 0;
     if (!app.gpu or fd < 0 or width == 0 or height == 0) return 0;
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotDisplayAccepted(vm)) return 0;
     const tex = c.zgpu_import_dmabuf(fd, @intCast(width), @intCast(height), @intCast(stride), fourcc, modifier, 0);
     if (tex <= 0) return 0;
     releaseDmabuf(vm);
@@ -2393,6 +2486,7 @@ fn onDmabuf(ud: ?*anyopaque, fd: c_int, width: u32, height: u32, stride: u32, fo
 
 fn onDmabufUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotDisplayAccepted(vm)) return;
     if (!vm.dmabuf or width <= 0 or height <= 0) return;
     if (x < 0 or y < 0) return;
     vm.update_count += 1;
@@ -2402,6 +2496,7 @@ fn onDmabufUpdate(ud: ?*anyopaque, x: i32, y: i32, width: i32, height: i32) call
 
 fn onDisable(ud: ?*anyopaque) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotDisplayAccepted(vm)) return;
     releaseDmabuf(vm);
     vm.has_frame = false;
     vm.dirty = true;
@@ -2409,6 +2504,8 @@ fn onDisable(ud: ?*anyopaque) callconv(.c) void {
 
 fn onMouseSet(ud: ?*anyopaque, x: i32, y: i32, on: i32) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotGuestCursorAccepted(vm)) return;
+    if (g_app) |a| monLog(a, "MS vm={d} x={d} y={d} on={d} park={} soft={} on_now={} upd={d}", .{ vm.index, x, y, on, vm.cursor_park_seen, vm.cursor_soft, vm.cursor_on, vm.last_upd_ms });
     // Older VioGpuDod drivers (<=100.94.104.24800) ignore the DXGK
     // Visible=FALSE flag and park the hardware sprite at (0,0) with
     // resource_id != 0.  Windows then composites a software cursor into the
@@ -2419,18 +2516,15 @@ fn onMouseSet(ud: ?*anyopaque, x: i32, y: i32, on: i32) callconv(.c) void {
     // hotplug or pointer-shape changes) must not re-enable the redundant
     // hardware sprite, otherwise both pointers jump around.
     const parked = x == 0 and y == 0 and on != 0;
-    if (parked) vm.cursor_park_seen = true;
+    if (parked) {
+        vm.cursor_park_seen = true;
+        vm.cursor_soft = true;
+    }
     if (on != 0 and !parked and vm.cursor_park_seen) {
-        // This driver parks its hw sprite at (0,0) when the desktop DWM
-        // composites a software cursor.  A non-zero MouseSet while the guest
-        // framebuffer is actively updating is a transient busy/shape cursor;
-        // keep the hw sprite suppressed so the software cursor is the only
-        // pointer.  On a static framebuffer (lock/login screen) the hw cursor
-        // is the real pointer, so allow it again.
-        const t = nowMs();
-        const recent1 = vm.last_upd_ms != 0 and t - vm.last_upd_ms < 400;
-        const recent2 = vm.prev_upd_ms != 0 and t - vm.prev_upd_ms < 400;
-        vm.cursor_soft = recent1 and recent2;
+        // Sticky software-cursor mode: never let a transient non-(0,0)
+        // MouseSet re-enable the parked hardware sprite.  This avoids the
+        // two-cursor flicker/jump when the framebuffer briefly stops updating.
+        vm.cursor_soft = true;
     }
     const vis = on != 0 and !parked and !vm.cursor_soft;
     if (x != vm.cursor_x or y != vm.cursor_y or vis != vm.cursor_on) vm.cursor_moved = true;
@@ -2445,6 +2539,7 @@ fn onMouseSet(ud: ?*anyopaque, x: i32, y: i32, on: i32) callconv(.c) void {
 
 fn onCursorDefine(ud: ?*anyopaque, w: i32, h: i32, hx: i32, hy: i32, data: [*c]const u8, len: usize) callconv(.c) void {
     const vm: *Slot = @ptrCast(@alignCast(ud.?));
+    if (!slotGuestCursorAccepted(vm)) return;
     if (w <= 0 or h <= 0 or w > CURSOR_MAX or h > CURSOR_MAX or data == null) return;
     const cw: u32 = @intCast(w);
     const ch: u32 = @intCast(h);
@@ -2670,6 +2765,12 @@ fn bitIsSet(bits: []const u8, bit: u32) bool {
     return (bits[byte] & (@as(u8, 1) << @intCast(bit % 8))) != 0;
 }
 
+fn monLog(app: *App, comptime fmt: []const u8, args: anytype) void {
+    if (!app.input_mon or app.mon_count >= 50000) return;
+    app.mon_count += 1;
+    std.debug.print("MON " ++ fmt ++ "\n", args);
+}
+
 fn classifyInput(fd: c_int) u8 {
     var evbits: [8]u8 = @splat(0);
     if (c.zvmm_evdev_evbits(fd, @ptrCast(&evbits), evbits.len) < 0) return 0;
@@ -2691,21 +2792,28 @@ fn onInputReady(ud: ?*anyopaque) callconv(.c) void {
 }
 
 fn addInputFd(app: *App, fd: c_int, path: []const u8) void {
-    if (app.in_count >= app.in_fds.len) {
+    var slot: usize = app.in_count;
+    for (0..app.in_fds.len) |i| {
+        if (app.in_fds[i] < 0) { slot = i; break; }
+    }
+    if (slot >= app.in_fds.len) {
         _ = c.close(fd);
         return;
     }
+    if (slot == app.in_count) app.in_count += 1;
     if (c.zvmm_evdev_grab(fd) < 0) {
         std.debug.print("input: EVIOCGRAB failed for {s}\n", .{path});
     }
-    app.in_fds[app.in_count] = fd;
-    app.in_paths[app.in_count] = path;
-    app.in_count += 1;
+    app.in_fds[slot] = fd;
+    app.in_paths[slot] = path;
+    const ik = classifyInput(fd);
+    app.in_kinds[slot] = ik;
+    monLog(app, "ADD {s} kind={d}", .{ path, ik });
     // Wake the main loop as soon as an input event is readable instead of
     // waiting up to one 8 ms UI tick; hotkeys/typing/mouse clicks are sent to
     // the guest with minimal latency while the periodic tick remains fallback.
     c.zmain_add_fd(fd, onInputReady, app);
-    std.debug.print("input: opened+grabbed {s} (kind={d})\n", .{ path, classifyInput(fd) });
+    std.debug.print("input: opened+grabbed {s} (kind={d})\n", .{ path, ik });
 }
 
 fn openInputPath(app: *App, path_z: [*:0]const u8, path_owned: []const u8) bool {
@@ -2719,6 +2827,18 @@ fn openInputPath(app: *App, path_z: [*:0]const u8, path_owned: []const u8) bool 
 }
 
 fn scanInputs(app: *App) void {
+    // Drop stale input fds whose device node disappeared (USB reset/replug or
+    // transient virtual input devices).  Without this, a re-created eventN
+    // path was considered "seen" forever and the new device was never grabbed.
+    for (0..app.in_count) |k| {
+        const p = app.in_paths[k] orelse continue;
+        if (c.zvmm_path_exists(p.ptr) != 1) {
+            if (app.in_fds[k] >= 0) _ = c.close(app.in_fds[k]);
+            app.in_fds[k] = -1;
+            app.in_paths[k] = null;
+            app.in_kinds[k] = 0;
+        }
+    }
     const dir = c.opendir("/dev/input");
     if (dir == null) return;
     defer _ = c.closedir(dir);
@@ -2743,6 +2863,11 @@ fn scanInputs(app: *App) void {
             }
         }
         if (seen) continue;
+        if (app.in_count >= app.in_fds.len) {
+            var has_free = false;
+            for (0..app.in_fds.len) |k| if (app.in_fds[k] < 0) { has_free = true; break; };
+            if (!has_free) continue;
+        }
 
         const fd = c.open(path.ptr, c.O_RDONLY | c.O_NONBLOCK | c.O_CLOEXEC);
         if (fd < 0) continue;
@@ -2764,11 +2889,12 @@ fn logFocus(app: *App, reason: []const u8) void {
     std.debug.print("input: {s} -> focused=vm{d} layout={s}\n", .{ reason, app.focused, if (app.layout_focus) "focus" else "grid" });
 }
 
-fn onPointerUpdate(app: *App) void {
-    if (!app.layout_focus) {
-        if (app.menu_open) return;
-        if (app.ptr_x >= @as(i32, @intCast(gridArea(app).w))) return;
-    }
+fn sendPointerAbsNow(app: *App) void {
+    // Pointer ownership is exclusive: in the 3x3 grid the host/UI pointer owns
+    // the mouse and must never move or click the guest pointer.  Only a
+    // fullscreen VM receives absolute pointer updates.
+    if (!app.layout_focus) return;
+    if (app.modal != .none or app.menu_open) return;
     if (app.ptr_x < 0 or app.ptr_y < 0) return;
     const idx = app.focused;
     if (idx >= app.count) return;
@@ -2787,7 +2913,28 @@ fn onPointerUpdate(app: *App) void {
     var gy: u32 = @intCast((@as(u64, @intCast(ry)) * vm.height) / rect.h);
     if (vm.flip_x) gx = vm.width - 1 - @min(gx, vm.width - 1);
     if (vm.flip_y) gy = vm.height - 1 - @min(gy, vm.height - 1);
+    monLog(app, "ABS_SEND vm={d} ptr={d},{d} -> {d},{d}", .{ vm.index, app.ptr_x, app.ptr_y, @min(gx, vm.width - 1), @min(gy, vm.height - 1) });
     _ = c.zdisplay_mouse_abs(disp, @min(gx, vm.width - 1), @min(gy, vm.height - 1));
+}
+
+/// Coalesce high-rate mouse motion (gaming mice can emit 1000 Hz) into at most
+/// one SetAbsPosition per ~8 ms, always sending the latest host position.  This
+/// prevents QEMU/D-Bus input queues from replaying a backlog of stale positions
+/// after the physical mouse stops (which looks like the guest cursor jumping).
+fn onPointerUpdate(app: *App) void {
+    if (!app.layout_focus) {
+        app.guest_abs_pending = false;
+        return;
+    }
+    if (app.modal != .none or app.menu_open) return;
+    const now = nowMs();
+    if (now - app.guest_abs_last_ms >= 8) {
+        app.guest_abs_pending = false;
+        app.guest_abs_last_ms = now;
+        sendPointerAbsNow(app);
+    } else {
+        app.guest_abs_pending = true;
+    }
 }
 
 fn flushPointer(app: *App) void {
@@ -2800,6 +2947,7 @@ fn flushPointer(app: *App) void {
         if (nx > max_x) nx = max_x;
         if (ny < 0) ny = 0;
         if (ny > max_y) ny = max_y;
+        if (app.input_mon) monLog(app, "PTR {d},{d} -> {d},{d} rel={d},{d} layout={s} focus={d} modal={s}", .{ app.ptr_x, app.ptr_y, nx, ny, app.rel_dx, app.rel_dy, if (app.layout_focus) "focus" else "grid", app.focused, @tagName(app.modal) });
         app.ptr_x = nx;
         app.ptr_y = ny;
         app.rel_dx = 0;
@@ -2807,6 +2955,13 @@ fn flushPointer(app: *App) void {
         onPointerUpdate(app);
     }
     if (app.wheel != 0) {
+        if (app.modal == .plugin_ui) {
+            app.plugin_ui_scroll -= app.wheel * 36;
+            if (app.plugin_ui_scroll < 0) app.plugin_ui_scroll = 0;
+            if (app.plugin_ui_scroll > 4000) app.plugin_ui_scroll = 4000;
+            app.wheel = 0;
+            return;
+        }
         if (app.modal == .files or app.modal == .filepick) {
             const visible = fileVisibleRows(app);
             const max_scroll: i32 = if (app.file_count > visible) @intCast(app.file_count - visible) else 0;
@@ -2821,10 +2976,14 @@ fn flushPointer(app: *App) void {
             app.wheel = 0;
             return;
         }
+        if (!app.layout_focus) {
+            app.wheel = 0;
+            return;
+        }
         const idx = app.focused;
         if (idx < app.count) {
             if (app.vms[idx].display) |disp| {
-                if (app.layout_focus or pointerInFocusedDisplay(app)) {
+                if (app.layout_focus) {
                     const steps = @min(@as(i32, 5), @max(@as(i32, -5), app.wheel));
                     const btn: u32 = if (steps > 0) 3 else 4;
                     var n: i32 = 0;
@@ -2869,12 +3028,19 @@ fn forceCursorRefresh(app: *App) void {
     std.debug.print("ui: force cursor refresh (grid)\n", .{});
     for (0..app.count) |i| {
         const vm = &app.vms[i];
+        // Grid mode only uses the grid pointer; guest cursor state is ignored
+        // and must not trigger extra redraws/pointer overlays.  Hide the guest
+        // cursor and clear stale visibility so re-entering fullscreen cannot
+        // draw the old hardware-cursor overlay on top of the framebuffer
+        // software cursor before the guest sends fresh cursor events.
         vm.cursor_soft = false;
         vm.cursor_park_seen = false;
+        vm.cursor_on = false;
+        vm.cursor_x = 0;
+        vm.cursor_y = 0;
         vm.last_upd_ms = 0;
         vm.prev_upd_ms = 0;
-        vm.cursor_moved = true;
-        vm.dirty = true;
+        vm.cursor_moved = false;
     }
     app.need_redraw = true;
 }
@@ -2885,6 +3051,8 @@ fn setFullscreen(app: *App, on: bool) void {
             app.fs_saved_x = app.ptr_x;
             app.fs_saved_y = app.ptr_y;
             app.layout_focus = true;
+            app.need_redraw = true;
+            syncDisplayAccept(app);
             std.debug.print("ui: mouse locked (fullscreen), saved pointer=({d},{d})\n", .{ app.fs_saved_x, app.fs_saved_y });
         }
         // The pointer stays where it is (absolute mode: the guest cursor follows
@@ -2894,6 +3062,8 @@ fn setFullscreen(app: *App, on: bool) void {
             app.ptr_x = app.fs_saved_x;
             app.ptr_y = app.fs_saved_y;
             app.layout_focus = false;
+            app.need_redraw = true;
+            syncDisplayAccept(app);
             std.debug.print("ui: mouse released (grid), pointer=({d},{d})\n", .{ app.ptr_x, app.ptr_y });
         }
         // Returning to the 3x3 main screen always refreshes cursor overlay and
@@ -3075,6 +3245,8 @@ fn onMouseButton(app: *App, code: u32, value: i32) void {
                 if (!pluginModalClick(app, app.ptr_x, app.ptr_y)) {
                     if (modalButtonAt(app, app.ptr_x, app.ptr_y)) |bi| modalButtonClick(app, bi);
                 }
+            } else if (app.modal == .plugin_ui) {
+                pluginUiClick(app, app.ptr_x, app.ptr_y);
             } else if (app.modal == .network or app.modal == .terminal or app.modal == .edit or app.modal == .prompt) {
                 if (app.modal == .network) {
                     if (netTabAt(app, app.ptr_x, app.ptr_y)) |ti| {
@@ -3172,10 +3344,13 @@ fn onMouseButton(app: *App, code: u32, value: i32) void {
                 }
             }
         }
+        // In grid mode the click belongs to the UI (focus / double-click /
+        // context menu); never forward a button press to the guest.
+        if (!app.layout_focus) return;
         const target = app.focused;
         if (target < app.count) {
             if (app.vms[target].display) |disp| {
-                if (app.layout_focus or pointerInFocusedDisplay(app)) {
+                if (app.layout_focus) {
                     _ = c.zdisplay_mouse_button(disp, qbtn, 1);
                     if (qbtn < app.button_owner.len) app.button_owner[qbtn] = target;
                 }
@@ -3205,6 +3380,7 @@ fn handleEvent(app: *App, etype: u16, code: u16, value: i32) void {
             onKeyEvent(app, code, value);
         }
     } else if (etype == c.EV_REL) {
+        if (app.input_mon) monLog(app, "REL path={s} kind={d} code={d} val={d}", .{ app.cur_input_path, app.cur_input_kind, code, value });
         if (code == c.REL_X) {
             app.rel_dx += value;
         } else if (code == c.REL_Y) {
@@ -3212,6 +3388,8 @@ fn handleEvent(app: *App, etype: u16, code: u16, value: i32) void {
         } else if (code == c.REL_WHEEL) {
             app.wheel += value;
         }
+    } else if (etype == c.EV_ABS) {
+        if (app.input_mon) monLog(app, "ABS path={s} kind={d} code={d} val={d}", .{ app.cur_input_path, app.cur_input_kind, code, value });
     }
 }
 
@@ -3220,6 +3398,9 @@ fn pollInputs(app: *App) void {
     var idx: usize = 0;
     while (idx < app.in_count) : (idx += 1) {
         const fd = app.in_fds[idx];
+        if (fd < 0) continue;
+        app.cur_input_path = app.in_paths[idx] orelse "";
+        app.cur_input_kind = app.in_kinds[idx];
         while (true) {
             const n = c.read(fd, &buf, buf.len);
             if (n <= 0) break;
@@ -3515,6 +3696,8 @@ fn ensureDisplayConnections(app: *App) void {
         if (disp) |d| {
             slot.display = d;
             _ = c.zdisplay_set_ui_info(d, app.cw, app.ch);
+            c.zdisplay_set_accept(d, if (!app.layout_focus or i == app.focused) 1 else 0);
+            c.zdisplay_set_cursor_accept(d, if (app.layout_focus and i == app.focused) 1 else 0);
             std.debug.print("ui: {s} display connected (ui_info {d}x{d})\n", .{ slot.name orelse "?", app.cw, app.ch });
         } else {
             if (err_msg != null) {
@@ -3528,6 +3711,8 @@ fn ensureDisplayConnections(app: *App) void {
 fn focusSlot(app: *App, idx: usize, reason: []const u8) void {
     if (idx >= app.count) return;
     app.focused = idx;
+    app.need_redraw = true;
+    syncDisplayAccept(app);
     logFocus(app, reason);
     if (app.vms[idx].name) |nm| {
         vmmSendFmt(app, "focus {s}\n", .{nm});
@@ -3595,8 +3780,9 @@ fn vmFlipY(vm: *const Slot) bool {
 fn uploadGpuTextures(app: *App) void {
     if (!app.gpu) return;
     for (0..app.count) |i| {
+        if (app.layout_focus and i != app.focused) continue;
         const vm = &app.vms[i];
-        if (vm.cursor_defined and vm.cursor_upload and vm.cursor_w > 0 and vm.cursor_h > 0 and vm.cursor_data != null) {
+        if (app.layout_focus and vm.cursor_defined and vm.cursor_upload and vm.cursor_w > 0 and vm.cursor_h > 0 and vm.cursor_data != null) {
             if (vm.cursor_tex != 0 and (vm.cursor_tex_w != vm.cursor_w or vm.cursor_tex_h != vm.cursor_h)) {
                 c.zgpu_texture_destroy(vm.cursor_tex);
                 vm.cursor_tex = 0;
@@ -3698,14 +3884,16 @@ fn guestCursorFor(app: *App, idx: usize) ?GuestCursor {
 /// Whether VM `idx`'s guest cursor can currently be on screen.
 fn guestCursorOnScreen(app: *App, idx: usize) bool {
     if (idx != app.focused) return false;
-    if (app.layout_focus) return true;
-    return pointerInFocusedDisplay(app);
+    // In grid mode the UI pointer is the only active pointer; guest cursor is
+    // neither drawn nor moved until the VM enters fullscreen.
+    return app.layout_focus;
 }
 
 /// The guest cursor that should replace the host arrow right now: the focused
 /// VM in fullscreen, or the focused VM being hovered in the grid.
 fn activeGuestCursor(app: *App) ?GuestCursor {
     if (app.modal != .none or app.menu_open) return null;
+    if (!app.layout_focus) return null;
     if (guestCursorOnScreen(app, app.focused)) return guestCursorFor(app, app.focused);
     return null;
 }
@@ -3720,7 +3908,6 @@ fn drawCursorGpu(app: *App) void {
         // (host) arrow on top of the guest's own cursor
         return;
     }
-    if (gridHoverUsesGuestCompositedCursor(app)) return;
     const s: i32 = 2;
     for (cursor_bitmap, 0..) |row, oy| {
         var ox: u32 = 0;
@@ -3843,7 +4030,7 @@ fn configReadText(app: *App) ?[]const u8 {
     const path = app.config_path orelse return null;
     const pz = std.fmt.allocPrintSentinel(app.arena, "{s}", .{path}, 0) catch return null;
     var len: usize = 0;
-    const raw = c.zvmm_read_file(pz.ptr, &len);
+    const raw = c.zvmm_read_file_timeout(pz.ptr, &len, 1500);
     if (raw == null) return null;
     defer c.free(@ptrCast(raw));
     return app.arena.dupe(u8, raw[0..len]) catch null;
@@ -3852,7 +4039,9 @@ fn configReadText(app: *App) ?[]const u8 {
 fn configWriteText(app: *App, data: []const u8) bool {
     const path = app.config_path orelse return false;
     const pz = std.fmt.allocPrintSentinel(app.arena, "{s}", .{path}, 0) catch return false;
-    return c.zvmm_write_file(pz.ptr, data.ptr, data.len) == 0;
+    const rc = c.zvmm_write_file_timeout(pz.ptr, data.ptr, data.len, 2000);
+    if (rc == -2) std.debug.print("ui: config save timed out (filesystem busy)\n", .{});
+    return rc == 0;
 }
 
 fn setModalError(app: *App, msg: []const u8) void {
@@ -4045,6 +4234,7 @@ fn networkField(text: []const u8) ?[]const u8 {
 
 fn closeModal(app: *App) void {
     if (app.modal == .terminal) closeTerminal(app);
+    if (app.modal == .plugin_ui) pluginUiClose(app);
     app.modal = .none;
     app.modal_error_len = 0;
     app.shift_down = false;
@@ -4055,6 +4245,7 @@ fn videoField(text: []const u8) ?[]const u8 {
     const s = std.mem.trim(u8, text, " \t");
     if (std.mem.eql(u8, s, "virtio-2d")) return "virtio-2d";
     if (std.mem.eql(u8, s, "virtio-gl")) return "virtio-gl";
+    if (std.mem.eql(u8, s, "virtio-gl-pci")) return "virtio-gl-pci";
     if (std.mem.eql(u8, s, "vga")) return "vga";
     return null;
 }
@@ -4168,7 +4359,7 @@ fn modalFieldHint(app: *const App) []const u8 {
             3 => "磁盘大小（MB）：创建 qcow2 动态磁盘；建议 Linux ≥1024，Windows ≥30720。",
             4 => "ISO 安装镜像：点击字段或「选择镜像」，在 /mnt/appdata 下选择 .iso 文件。",
             5 => "网络模式：tap=桥接 br0 并自动 DHCP 获取 100.x 地址；\nuser=用户态 NAT（可选 SSH 转发）；none=无网卡。",
-            6 => "显示模式：virtio-2d 通用 2D；virtio-gl 支持 OpenGL/Windows 3D；vga 兼容旧系统。",
+            6 => "显示模式：virtio-2d 通用 2D；virtio-gl 支持 OpenGL/Windows 3D；virtio-gl-pci 原生 Linux 3D（virgl/Venus）；vga 兼容旧系统。",
             7 => "自动启动：true=开机由 VMM 自动启动；false=需要手动启动。",
             8 => "SSH 转发端口：仅 user 网络生效，留空自动从 2201-2209 分配。",
             9 => "音频：映射宿主 ALSA 声卡到 guest Intel HDA；例如 plughw:0,0（ALC887 模拟声卡）；\n留空或 none 关闭。",
@@ -4184,7 +4375,7 @@ fn modalFieldHint(app: *const App) []const u8 {
             3 => "ISO 安装镜像：可留空移除光驱；点击字段或「选择镜像」选取 .iso。",
             4 => "网络：tap 桥接 br0 / user 用户态 NAT / none 无网卡。",
             5 => "自动启动：true=开机自动启动；false=手动启动。",
-            6 => "显示：virtio-2d 通用；virtio-gl 支持 3D；vga 兼容旧系统。",
+            6 => "显示：virtio-2d 通用；virtio-gl 支持 3D；virtio-gl-pci 原生 Linux 3D；vga 兼容旧系统。",
             7 => "SSH 转发端口：仅 user 网络生效，留空自动分配。",
             8 => "音频：ALSA 宿主声卡设备（如 plughw:0,0）；留空移除音频映射。",
             9 => "USB 总线：CSV 列表，如 7,8；重启 VM 时重新扫描并映射设备；留空关闭。",
@@ -4271,7 +4462,7 @@ fn openCreateModal(app: *App) void {
     setModalField(app, 3, "磁盘 MB", "1024");
     setModalField(app, 4, "ISO 安装镜像路径(可空)", "");
     setModalField(app, 5, "网络(user/none/tap)", "tap");
-    setModalField(app, 6, "视频(virtio-2d/virtio-gl/vga)", "virtio-2d");
+    setModalField(app, 6, "视频(virtio-2d/virtio-gl/virtio-gl-pci/vga)", "virtio-2d");
     setModalField(app, 7, "自动启动(true/false)", "false");
     setModalField(app, 8, "SSH 转发端口(可空=自动)", "");
     setModalField(app, 9, "音频设备(如 plughw:0,0，可空)", "");
@@ -4333,7 +4524,7 @@ fn openConfigModal(app: *App, idx: usize) void {
     setModalField(app, 3, "ISO 安装镜像路径(可空)", cdrom);
     setModalField(app, 4, "网络(user/none/tap)", if (net.len > 0) net else "none");
     setModalField(app, 5, "自动启动(true/false)", if (auto.len > 0) auto else "false");
-    setModalField(app, 6, "视频(virtio-2d/virtio-gl/vga)", if (vid.len > 0) vid else "virtio-2d");
+    setModalField(app, 6, "视频(virtio-2d/virtio-gl/virtio-gl-pci/vga)", if (vid.len > 0) vid else "virtio-2d");
     setModalField(app, 7, "SSH 转发端口", port_s);
     setModalField(app, 8, "音频设备(如 plughw:0,0，可空)", audio);
     setModalField(app, 9, "USB 总线(如 7,8，可空)", usbs);
@@ -4371,7 +4562,7 @@ fn modalConfirm(app: *App) void {
         .delete => confirmDelete(app),
         .prompt => confirmPrompt(app),
         .edit => editorSave(app),
-        .network, .terminal, .files, .filepick, .plugins => {},
+        .network, .terminal, .files, .filepick, .plugins, .plugin_ui => {},
     }
 }
 
@@ -4389,7 +4580,7 @@ fn confirmCreate(app: *App) void {
     const iso = std.mem.trim(u8, fieldSlice(&app.modal_fields[4]), " \t");
     if (iso.len > 0 and !validPath(iso)) { setModalError(app, "ISO 路径无效"); return; }
     const net = networkField(fieldSlice(&app.modal_fields[5])) orelse { setModalError(app, "网络只能是 user、none 或 tap"); return; };
-    const video = videoField(fieldSlice(&app.modal_fields[6])) orelse { setModalError(app, "视频只能是 virtio-2d、virtio-gl 或 vga"); return; };
+    const video = videoField(fieldSlice(&app.modal_fields[6])) orelse { setModalError(app, "视频只能是 virtio-2d、virtio-gl、virtio-gl-pci 或 vga"); return; };
     const autostart = parseBoolField(fieldSlice(&app.modal_fields[7])) orelse { setModalError(app, "自动启动只能是 true 或 false"); return; };
     const audio = std.mem.trim(u8, fieldSlice(&app.modal_fields[9]), " \t");
     if (!validAudioSpec(audio)) { setModalError(app, "音频设备格式无效（示例 plughw:0,0）"); return; }
@@ -4457,7 +4648,7 @@ fn confirmConfig(app: *App) void {
     if (iso.len > 0 and !validPath(iso)) { setModalError(app, "ISO 路径无效"); return; }
     const net = networkField(fieldSlice(&app.modal_fields[4])) orelse { setModalError(app, "网络只能是 user、none 或 tap"); return; };
     const auto = parseBoolField(fieldSlice(&app.modal_fields[5])) orelse { setModalError(app, "自动启动只能是 true 或 false"); return; };
-    const video = videoField(fieldSlice(&app.modal_fields[6])) orelse { setModalError(app, "视频只能是 virtio-2d、virtio-gl 或 vga"); return; };
+    const video = videoField(fieldSlice(&app.modal_fields[6])) orelse { setModalError(app, "视频只能是 virtio-2d、virtio-gl、virtio-gl-pci 或 vga"); return; };
     const audio_cfg = std.mem.trim(u8, fieldSlice(&app.modal_fields[8]), " \t");
     if (!validAudioSpec(audio_cfg)) { setModalError(app, "音频设备格式无效（示例 plughw:0,0）"); return; }
     const usb_cfg = std.mem.trim(u8, fieldSlice(&app.modal_fields[9]), " \t");
@@ -6440,6 +6631,11 @@ fn pluginParseListLine(app: *App, line: []const u8) void {
     const btns = it.next() orelse "";
     const desc = it.next() orelse "";
     const errm = it.next() orelse "";
+    const ui_en = it.next() orelse "0";
+    const ui_title = it.next() orelse "";
+    const ui_w = it.next() orelse "760";
+    const ui_h = it.next() orelse "540";
+    const entry = it.next() orelse "bin/run.sh";
     const info = &app.plugins[app.plugin_count];
     info.* = .{};
     fixedSet(&info.id, &info.id_len, id);
@@ -6450,6 +6646,11 @@ fn pluginParseListLine(app: *App, line: []const u8) void {
     fixedSet(&info.icon, &info.icon_len, icon);
     fixedSet(&info.desc, &info.desc_len, desc);
     fixedSet(&info.err, &info.err_len, errm);
+    info.ui_enabled = std.mem.eql(u8, ui_en, "1");
+    fixedSet(&info.ui_title, &info.ui_title_len, ui_title);
+    info.ui_width = std.fmt.parseInt(u32, ui_w, 10) catch 760;
+    info.ui_height = std.fmt.parseInt(u32, ui_h, 10) catch 540;
+    fixedSet(&info.entry, &info.entry_len, entry);
     var bit = std.mem.splitScalar(u8, btns, ',');
     while (bit.next()) |bs| {
         if (bs.len == 0 or info.button_count >= info.buttons.len) continue;
@@ -6620,7 +6821,7 @@ fn pluginPoll(app: *App) void {
         app.plugin_busy = false;
         pluginSetOutput(app, false, "插件服务", "插件响应超时，连接已重置");
     }
-    if (app.modal == .plugins and app.plugin_fd >= 0 and !app.plugin_waiting and nowMs() - app.plugin_last_list_ms >= 1500) {
+    if ((app.modal == .plugins or app.plugin_count == 0) and app.plugin_fd >= 0 and !app.plugin_waiting and nowMs() - app.plugin_last_list_ms >= 1500) {
         pluginRequestList(app);
     }
 }
@@ -6664,14 +6865,19 @@ fn pluginCardRect(app: *const App, idx: usize) Rect {
 
 fn pluginActionRect(app: *const App, card: Rect, bi: usize, count: usize) Rect {
     _ = app;
-    const bw: u32 = 128;
+    const bw: u32 = 118;
     const bh: u32 = 30;
     const gap: u32 = 8;
     const toggle_w: u32 = 74;
     const total = @as(u32, @intCast(count)) * bw + @as(u32, @intCast(if (count > 1) count - 1 else 0)) * gap;
     const toggle_x = card.x + card.w - 16 - toggle_w;
-    const x0 = if (toggle_x > total + 28) toggle_x - 12 - total else card.x + 16;
+    const x0 = if (toggle_x > total + 28 + 104) toggle_x - 12 - total - 104 else card.x + 16;
     return .{ .x = x0 + @as(u32, @intCast(bi)) * (bw + gap), .y = card.y + card.h - 42, .w = bw, .h = bh };
+}
+
+fn pluginUiOpenRect(card: Rect) Rect {
+    const toggle_x = card.x + card.w - 16 - 74;
+    return .{ .x = if (toggle_x > card.x + 116) toggle_x - 8 - 96 else card.x + 16, .y = card.y + card.h - 42, .w = 96, .h = 30 };
 }
 
 fn pluginToggleRect(card: Rect) Rect {
@@ -6685,6 +6891,10 @@ fn pluginModalClick(app: *App, x: i32, y: i32) bool {
         const card = pluginCardRect(app, idx);
         if (!pointerInRect(card, x, y)) continue;
         const p = &app.plugins[idx];
+        if (p.ui_enabled and pointerInRect(pluginUiOpenRect(card), x, y)) {
+            openPluginUi(app, idx);
+            return true;
+        }
         if (pointerInRect(pluginToggleRect(card), x, y)) {
             pluginToggle(app, idx);
             return true;
@@ -6778,6 +6988,13 @@ fn drawPluginsModal(app: *App, r: Rect, pad: u32) void {
         }
         if (!ready and p.err_len > 0 and p.desc_len > 0) {
             uiText(app, card.x + 18, card.y + 74, fitTextPrefix(fixedSlice(&p.err, p.err_len), card.w - 190, 1), 0xFFFCA5A5, 1);
+        }
+
+        // Open plugin UI button
+        if (p.ui_enabled) {
+            const ur = pluginUiOpenRect(card);
+            uiRoundRect(app, ur.x, ur.y, ur.w, ur.h, @as(u32, 6), if (ready) 0xFF2563EB else 0xFF334155);
+            uiText(app, ur.x + (ur.w - textWidth("打开界面", 1)) / 2, ur.y + 8, "打开界面", if (ready) 0xFFFFFFFF else 0xFF64748B, 1);
         }
 
         // Toggle button
@@ -6912,6 +7129,7 @@ fn modalW(app: *const App) u32 {
         .plugins => 1060,
         .create, .config => 900,
         .prompt => 640,
+        .plugin_ui => app.plugin_ui_w,
         else => 860,
     };
     return if (maxw < want) maxw else want;
@@ -6928,6 +7146,7 @@ fn modalH(app: *const App) u32 {
         .edit => 800,
         .create, .config => 620,
         .prompt => 300,
+        .plugin_ui => app.plugin_ui_h,
         else => blk: {
             const n: u32 = @intCast(if (app.modal_field_count == 0) 1 else app.modal_field_count);
             break :blk 150 + n * 46 + 70;
@@ -7027,7 +7246,16 @@ fn fileRowAt(app: *const App, x: i32, y: i32) ?usize {
 }
 
 fn uiRect(app: *App, x: u32, y: u32, w: u32, h: u32, color: u32) void {
-    if (app.gpu) gpuRect(app, x, y, w, h, color) else fillRect(app.canvas, app.cw, x, y, w, h, color);
+    var rx = x; var ry = y; var rw = w; var rh = h;
+    if (app.pui_clip) |cl| {
+        const x1 = @min(@as(u64, x) + w, @as(u64, cl.x) + cl.w);
+        const y1 = @min(@as(u64, y) + h, @as(u64, cl.y) + cl.h);
+        const x0 = @max(x, cl.x);
+        const y0 = @max(y, cl.y);
+        if (x1 <= x0 or y1 <= y0) return;
+        rx = x0; ry = y0; rw = @intCast(x1 - x0); rh = @intCast(y1 - y0);
+    }
+    if (app.gpu) gpuRect(app, rx, ry, rw, rh, color) else fillRect(app.canvas, app.cw, rx, ry, rw, rh, color);
 }
 
 fn uiRoundRect(app: *App, x: u32, y: u32, w: u32, h: u32, r_in: u32, color: u32) void {
@@ -7054,6 +7282,11 @@ fn uiRoundRect(app: *App, x: u32, y: u32, w: u32, h: u32, r_in: u32, color: u32)
 }
 
 fn uiText(app: *App, x: u32, y: u32, text: []const u8, color: u32, scale: u32) void {
+    if (app.pui_clip) |cl| {
+        const lh: u32 = if (scale >= 2) 22 else 14;
+        if (y < cl.y or y + lh > cl.y + cl.h) return;
+        if (x >= cl.x + cl.w) return;
+    }
     if (app.gpu) gpuText(app, x, y, text, color, scale) else drawText(app, x, y, text, color, scale);
 }
 
@@ -7103,6 +7336,7 @@ fn modalTitle(app: *const App) []const u8 {
         .prompt => app.prompt_title[0..app.prompt_title_len],
         .edit => "文本编辑器",
         .plugins => "插件管理",
+        .plugin_ui => if (app.plugin_ui_title_len > 0) app.plugin_ui_title[0..app.plugin_ui_title_len] else "插件",
         else => "",
     };
 }
@@ -7338,13 +7572,17 @@ fn drawModal(app: *App) void {
     uiText(app, r.x + pad + 6, r.y + 16, modalTitle(app), 0xFFFFFFFF, 2);
     if (app.modal == .filepick) {
         uiText(app, r.x + r.w - 150, r.y + 20, "Esc 取消", 0xFF94A3B8, 1);
+    } else if (app.modal == .plugin_ui) {
+        uiText(app, r.x + r.w - 150, r.y + 20, "点击 X 关闭", 0xFF94A3B8, 1);
     } else if (app.modal != .terminal) {
         uiText(app, r.x + r.w - 150, r.y + 20, "Esc 关闭", 0xFF94A3B8, 1);
     } else {
         uiText(app, r.x + r.w - 170, r.y + 20, "PTY xterm-256color", 0xFF94A3B8, 1);
     }
 
-    if (app.modal == .network) {
+    if (app.modal == .plugin_ui) {
+        drawPluginUiModal(app, r, pad);
+    } else if (app.modal == .network) {
         drawNetworkLayer(app, r, pad);
     } else if (app.modal == .terminal) {
         const sr = termScreenRect(app);
@@ -7747,6 +7985,10 @@ fn modalKeyEvent(app: *App, key: u32, value: i32) bool {
     }
     if (value != 1) return true;
 
+    if (app.modal == .plugin_ui) {
+        return pluginUiKeyEvent(app, key);
+    }
+
     if (app.modal == .plugins) {
         if (key == c.KEY_ESC) {
             closeModal(app);
@@ -7975,6 +8217,1027 @@ fn slotAt(app: *const App, x: i32, y: i32) ?usize {
     return null;
 }
 
+// ---------- plugin UI runtime (declarative widget tree over NDJSON) ----------
+
+fn puiGetStr(o: std.json.ObjectMap, key: []const u8) []const u8 {
+    if (o.get(key)) |v| {
+        return switch (v) {
+            .string => |s| s,
+            else => "",
+        };
+    }
+    return "";
+}
+
+fn puiGetU32(o: std.json.ObjectMap, key: []const u8, def: u32) u32 {
+    if (o.get(key)) |v| {
+        return switch (v) {
+            .integer => |i| if (i < 0) 0 else @intCast(i),
+            .float => |f| if (f < 0) 0 else @intFromFloat(f),
+            else => def,
+        };
+    }
+    return def;
+}
+
+fn puiGetBool(o: std.json.ObjectMap, key: []const u8, def: bool) bool {
+    if (o.get(key)) |v| {
+        return switch (v) {
+            .bool => |b| b,
+            .integer => |i| i != 0,
+            else => def,
+        };
+    }
+    return def;
+}
+
+fn puiGetF32(o: std.json.ObjectMap, key: []const u8, def: f32) f32 {
+    if (o.get(key)) |v| {
+        return switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |i| @floatFromInt(i),
+            else => def,
+        };
+    }
+    return def;
+}
+
+fn puiNodeObj(v: std.json.Value) ?std.json.ObjectMap {
+    return switch (v) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+fn puiWriteEsc(buf: []u8, n: *usize, s: []const u8) void {
+    for (s) |ch| {
+        var part: []const u8 = &[_]u8{ch};
+        var tmp: [8]u8 = undefined;
+        switch (ch) {
+            '"' => part = "\\\"",
+            '\\' => part = "\\\\",
+            '\n' => part = "\\n",
+            '\r' => part = "\\r",
+            '\t' => part = "\\t",
+            else => {
+                if (ch < 0x20) {
+                    tmp[0] = '\\';
+                    tmp[1] = 'u';
+                    tmp[2] = '0';
+                    tmp[3] = '0';
+                    const hex = "0123456789abcdef";
+                    tmp[4] = hex[(ch >> 4) & 0xf];
+                    tmp[5] = hex[ch & 0xf];
+                    part = tmp[0..6];
+                }
+            },
+        }
+        if (n.* + part.len < buf.len) {
+            @memcpy(buf[n.* .. n.* + part.len], part);
+            n.* += part.len;
+        }
+    }
+}
+
+fn puiWriteRaw(app: *App, data: []const u8) bool {
+    if (app.plugin_ui_in_fd < 0) return false;
+    var off: usize = 0;
+    while (off < data.len) {
+        const w = c.write(app.plugin_ui_in_fd, data.ptr + off, data.len - off);
+        if (w <= 0) return false;
+        off += @intCast(w);
+    }
+    return true;
+}
+
+fn puiSendEvent(app: *App, target: []const u8, event: []const u8, value_str: ?[]const u8, value_bool: ?bool) void {
+    var line: [1024]u8 = undefined;
+    var n: usize = 0;
+    const prefix = "{\"type\":\"event\",\"target\":\"";
+    if (prefix.len < line.len) { @memcpy(line[0..prefix.len], prefix); n = prefix.len; }
+    puiWriteEsc(&line, &n, target);
+    const mid = "\",\"event\":\"";
+    if (n + mid.len < line.len) { @memcpy(line[n .. n + mid.len], mid); n += mid.len; }
+    puiWriteEsc(&line, &n, event);
+    const vp = "\",\"value\":";
+    if (n + vp.len < line.len) { @memcpy(line[n .. n + vp.len], vp); n += vp.len; }
+    if (value_bool) |b| {
+        const bs = if (b) "true" else "false";
+        if (n + bs.len < line.len) { @memcpy(line[n .. n + bs.len], bs); n += bs.len; }
+    } else if (value_str) |vs| {
+        if (n + 1 < line.len) { line[n] = '"'; n += 1; }
+        puiWriteEsc(&line, &n, vs);
+        if (n + 1 < line.len) { line[n] = '"'; n += 1; }
+    } else {
+        if (n + 4 < line.len) { @memcpy(line[n .. n + 4], "null"); n += 4; }
+    }
+    if (n + 3 <= line.len) { line[n] = '}'; line[n + 1] = '\n'; n += 2; }
+    _ = puiWriteRaw(app, line[0..n]);
+}
+
+fn pluginUiClose(app: *App) void {
+    if (app.plugin_ui_in_fd >= 0) { _ = c.close(app.plugin_ui_in_fd); app.plugin_ui_in_fd = -1; }
+    if (app.plugin_ui_out_fd >= 0) { _ = c.close(app.plugin_ui_out_fd); app.plugin_ui_out_fd = -1; }
+    if (app.plugin_ui_pid > 0) {
+        _ = c.zvmm_plugin_stop_wait(app.plugin_ui_pid);
+        app.plugin_ui_pid = -1;
+    }
+    app.plugin_ui_root = null;
+    _ = app.plugin_ui_arena.reset(.retain_capacity);
+    app.plugin_ui_editing = false;
+    app.plugin_ui_edit_id_len = 0;
+    app.plugin_ui_edit_len = 0;
+    app.plugin_ui_len = 0;
+    app.plugin_ui_hit_count = 0;
+    app.plugin_ui_scroll = 0;
+    app.plugin_ui_term_id_len = 0;
+}
+
+fn openPluginUiById(app: *App, id: []const u8) void {
+    for (0..app.plugin_count) |i| {
+        if (std.mem.eql(u8, fixedSlice(&app.plugins[i].id, app.plugins[i].id_len), id)) {
+            openPluginUi(app, i);
+            return;
+        }
+    }
+    var b: [96]u8 = undefined;
+    setStatus(app, std.fmt.bufPrint(&b, "插件未安装: {s}", .{id}) catch "插件未安装");
+}
+
+fn openPluginUi(app: *App, plugin_idx: usize) void {
+    if (plugin_idx >= app.plugin_count) return;
+    const p = &app.plugins[plugin_idx];
+    if (!p.ui_enabled) {
+        setStatus(app, "该插件未提供界面");
+        return;
+    }
+    if (!std.mem.eql(u8, fixedSlice(&p.status, p.status_len), "ready")) {
+        setStatus(app, "插件当前不可用（请先启用或检查清单）");
+        return;
+    }
+    if (app.modal == .plugin_ui) pluginUiClose(app);
+    const id = fixedSlice(&p.id, p.id_len);
+    var dir_buf: [256]u8 = undefined;
+    const dir = fmtZ(&dir_buf, "/mnt/appdata/plugins/{s}", .{id}) orelse return;
+    var entry_buf: [128]u8 = undefined;
+    const entry_rel = if (p.entry_len > 0) fixedSlice(&p.entry, p.entry_len) else "bin/run.sh";
+    const full_buf = fmtZ(&entry_buf, "/mnt/appdata/plugins/{s}/{s}", .{ id, entry_rel }) orelse return;
+    var log_buf: [256]u8 = undefined;
+    const logp = fmtZ(&log_buf, "/mnt/appdata/logs/plugins/{s}.log", .{id}) orelse null;
+    var infd: c_int = -1;
+    var outfd: c_int = -1;
+    var pid: c_int = -1;
+    var id_buf: [64]u8 = undefined;
+    const idz = fmtZ(&id_buf, "{s}", .{id}) orelse return;
+    if (c.zvmm_plugin_spawn(dir.ptr, full_buf.ptr, idz.ptr, if (logp) |l| l.ptr else null, &infd, &outfd, &pid) != 0) {
+        setStatus(app, "无法启动插件界面");
+        return;
+    }
+    app.plugin_ui_in_fd = infd;
+    app.plugin_ui_out_fd = outfd;
+    app.plugin_ui_pid = pid;
+    fixedSet(&app.plugin_ui_id, &app.plugin_ui_id_len, id);
+    const title = if (p.ui_title_len > 0) fixedSlice(&p.ui_title, p.ui_title_len) else fixedSlice(&p.name, p.name_len);
+    fixedSet(&app.plugin_ui_title, &app.plugin_ui_title_len, title);
+    app.plugin_ui_w = @max(520, @min(p.ui_width, 1200));
+    app.plugin_ui_h = @max(360, @min(p.ui_height, 860));
+    app.plugin_ui_root = null;
+    _ = app.plugin_ui_arena.reset(.retain_capacity);
+    app.plugin_ui_msg_len = 0;
+    app.plugin_ui_msg_err = false;
+    app.plugin_ui_editing = false;
+    app.plugin_ui_edit_id_len = 0;
+    app.plugin_ui_edit_len = 0;
+    app.plugin_ui_len = 0;
+    app.plugin_ui_hit_count = 0;
+    app.plugin_ui_scroll = 0;
+    app.plugin_ui_term_id_len = 0;
+    app.modal = .plugin_ui;
+    app.modal_error_len = 0;
+    app.need_redraw = true;
+    const init = "{\"type\":\"init\",\"host\":{\"version\":\"v60\"}}\n";
+    _ = puiWriteRaw(app, init);
+    std.debug.print("ui: plugin UI open {s} pid={d}\n", .{ id, pid });
+}
+
+fn pluginUiHandleLine(app: *App, line_in: []const u8) void {
+    const line = std.mem.trim(u8, line_in, " \t\r\n");
+    if (line.len == 0) return;
+    if (line.len > 60000) return;
+    const is_render = std.mem.startsWith(u8, line, "{\"type\":\"render\"");
+    if (is_render) {
+        // Render messages replace the retained tree and reset the per-view arena.
+        app.plugin_ui_root = null;
+        _ = app.plugin_ui_arena.reset(.retain_capacity);
+    }
+    var temp_arena: std.heap.ArenaAllocator = undefined;
+    var use_temp = false;
+    if (!is_render) {
+        temp_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        use_temp = true;
+    }
+    defer if (use_temp) temp_arena.deinit();
+    const alloc = if (use_temp) temp_arena.allocator() else app.plugin_ui_arena.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, line, .{}) catch {
+        fixedSet(&app.plugin_ui_msg, &app.plugin_ui_msg_len, "插件返回了无法解析的 JSON");
+        app.plugin_ui_msg_err = true;
+        app.need_redraw = true;
+        return;
+    };
+    const obj = puiNodeObj(parsed) orelse return;
+    const typ = puiGetStr(obj, "type");
+    if (std.mem.eql(u8, typ, "render")) {
+        if (obj.get("root")) |root| {
+            if (puiNodeObj(root) != null) {
+                app.plugin_ui_root = root;
+                app.plugin_ui_msg_len = 0;
+                app.plugin_ui_msg_err = false;
+                app.plugin_ui_hit_count = 0;
+                const t = puiGetStr(obj, "title");
+                if (t.len > 0) fixedSet(&app.plugin_ui_title, &app.plugin_ui_title_len, t);
+                app.need_redraw = true;
+            }
+        }
+    } else if (std.mem.eql(u8, typ, "toast") or std.mem.eql(u8, typ, "error")) {
+        const text = if (obj.get("text")) |v| switch (v) { .string => |s| s, else => "" } else if (obj.get("message")) |v| switch (v) { .string => |s| s, else => "" } else "";
+        if (text.len > 0) {
+            fixedSet(&app.plugin_ui_msg, &app.plugin_ui_msg_len, text);
+            app.plugin_ui_msg_err = std.mem.eql(u8, typ, "error");
+            app.need_redraw = true;
+        }
+    } else if (std.mem.eql(u8, typ, "close")) {
+        if (app.modal == .plugin_ui) closeModal(app);
+    }
+}
+
+fn pluginUiPoll(app: *App) void {
+    if (app.plugin_ui_out_fd < 0) return;
+    // Never spend more than a few reads per tick on a chatty plugin.
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        if (app.plugin_ui_len >= app.plugin_ui_buf.len - 1) app.plugin_ui_len = 0;
+        const n = c.read(app.plugin_ui_out_fd, app.plugin_ui_buf[app.plugin_ui_len..].ptr, app.plugin_ui_buf.len - app.plugin_ui_len);
+        if (n <= 0) {
+            if (n == 0 and app.plugin_ui_out_fd >= 0) {
+                if (app.modal == .plugin_ui) {
+                    closeModal(app);
+                    setStatus(app, "插件界面已关闭");
+                } else {
+                    pluginUiClose(app);
+                }
+            }
+            break;
+        }
+        app.plugin_ui_len += @intCast(n);
+        while (std.mem.indexOfScalar(u8, app.plugin_ui_buf[0..app.plugin_ui_len], '\n')) |nl| {
+            var line_copy: [60000]u8 = undefined;
+            const ll = @min(nl, line_copy.len);
+            @memcpy(line_copy[0..ll], app.plugin_ui_buf[0..ll]);
+            const rest = app.plugin_ui_len - (nl + 1);
+            if (rest > 0) std.mem.copyForwards(u8, app.plugin_ui_buf[0..rest], app.plugin_ui_buf[nl + 1 .. app.plugin_ui_len]);
+            app.plugin_ui_len = rest;
+            pluginUiHandleLine(app, line_copy[0..ll]);
+            if (app.plugin_ui_out_fd < 0) return;
+        }
+    }
+}
+
+fn puiWrapCount(text: []const u8, max_w: u32, scale: u32, max_lines: u32) u32 {
+    var off: usize = 0;
+    var lines: u32 = 1;
+    var cur_w: u32 = 0;
+    while (off < text.len) {
+        if (text[off] == '\n') {
+            off += 1;
+            lines += 1;
+            cur_w = 0;
+            if (lines >= max_lines) return max_lines;
+            continue;
+        }
+        const clen = std.unicode.utf8ByteSequenceLength(text[off]) catch 1;
+        const next = @min(text.len, off + clen);
+        const cw = textWidth(text[off..next], scale);
+        if (cw > 0 and cur_w + cw > max_w) {
+            lines += 1;
+            cur_w = 0;
+            if (lines >= max_lines) return max_lines;
+        }
+        cur_w += cw;
+        off = next;
+    }
+    return @max(1, lines);
+}
+
+fn puiTextStyle(style: []const u8, out_scale: *u32, out_color: *u32) void {
+    if (std.mem.eql(u8, style, "title")) { out_scale.* = 2; out_color.* = 0xFFFFFFFF; }
+    else if (std.mem.eql(u8, style, "heading")) { out_scale.* = 2; out_color.* = 0xFFE2E8F0; }
+    else if (std.mem.eql(u8, style, "caption")) { out_scale.* = 1; out_color.* = 0xFF94A3B8; }
+    else if (std.mem.eql(u8, style, "mono")) { out_scale.* = 1; out_color.* = 0xFFD1FAE5; }
+    else if (std.mem.eql(u8, style, "error")) { out_scale.* = 1; out_color.* = 0xFFFCA5A5; }
+    else if (std.mem.eql(u8, style, "success")) { out_scale.* = 1; out_color.* = 0xFF86EFAC; }
+    else if (std.mem.eql(u8, style, "warning")) { out_scale.* = 1; out_color.* = 0xFFFCD34D; }
+    else if (std.mem.eql(u8, style, "accent")) { out_scale.* = 1; out_color.* = 0xFF93C5FD; }
+    else if (std.mem.eql(u8, style, "muted")) { out_scale.* = 1; out_color.* = 0xFF64748B; }
+    else { out_scale.* = 1; out_color.* = 0xFFCBD5E1; }
+}
+
+fn puiMeasure(v: std.json.Value, w: u32) u32 {
+    const obj = puiNodeObj(v) orelse return 0;
+    const typ = puiGetStr(obj, "type");
+    const gap = puiGetU32(obj, "gap", 8);
+    if (std.mem.eql(u8, typ, "text")) {
+        var sc: u32 = 1; var col: u32 = 0;
+        puiTextStyle(puiGetStr(obj, "style"), &sc, &col);
+        const lh: u32 = if (sc >= 2) 24 else 18;
+        return puiWrapCount(puiGetStr(obj, "text"), w, sc, 40) * lh + 4;
+    }
+    if (std.mem.eql(u8, typ, "button")) return 38;
+    if (std.mem.eql(u8, typ, "badge")) return 32;
+    if (std.mem.eql(u8, typ, "input")) return if (puiGetStr(obj, "label").len > 0) 54 else 38;
+    if (std.mem.eql(u8, typ, "checkbox") or std.mem.eql(u8, typ, "switch")) return 32;
+    if (std.mem.eql(u8, typ, "progress")) return 42;
+    if (std.mem.eql(u8, typ, "separator")) return 14;
+    if (std.mem.eql(u8, typ, "spacer")) return puiGetU32(obj, "h", 8);
+    if (std.mem.eql(u8, typ, "alert")) {
+        const lh: u32 = 18;
+        return puiWrapCount(puiGetStr(obj, "text"), if (w > 16) w - 16 else w, 1, 4) * lh + 18;
+    }
+    if (std.mem.eql(u8, typ, "textarea")) return puiGetU32(obj, "h", 180);
+    if (std.mem.eql(u8, typ, "kv")) {
+        var n: u32 = 0;
+        if (obj.get("items")) |it| switch (it) { .array => |a| n = @intCast(a.items.len), else => {} };
+        return n * 24 + 8;
+    }
+    if (std.mem.eql(u8, typ, "list")) {
+        var n: u32 = 0;
+        if (obj.get("items")) |it| switch (it) { .array => |a| n = @intCast(a.items.len), else => {} };
+        return n * 30 + 8;
+    }
+    if (std.mem.eql(u8, typ, "scroll")) return puiGetU32(obj, "h", 180);
+    if (std.mem.eql(u8, typ, "terminal")) {
+        const rows: u32 = @max(1, @min(puiGetU32(obj, "rows", 24), 80));
+        return rows * 18 + 18;
+    }
+    if (std.mem.eql(u8, typ, "card")) {
+        const pad = puiGetU32(obj, "padding", 12);
+        var h: u32 = pad * 2;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                const iw = if (w > pad * 2) w - pad * 2 else w;
+                for (arr.items, 0..) |child, ci| {
+                    h += puiMeasure(child, iw);
+                    if (ci + 1 < arr.items.len) h += gap;
+                }
+            },
+            else => {},
+        };
+        return h;
+    }
+    if (std.mem.eql(u8, typ, "row")) {
+        var maxh: u32 = 0;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                const n: u32 = @intCast(arr.items.len);
+                const total_gap: u32 = if (n > 1) gap * (n - 1) else 0;
+                const cw: u32 = if (n > 0 and w > total_gap) (w - total_gap) / n else w;
+                for (arr.items) |child| maxh = @max(maxh, puiMeasure(child, cw));
+            },
+            else => {},
+        };
+        return maxh;
+    }
+    // column or unknown: sum children
+    var h: u32 = 0;
+    const pad = puiGetU32(obj, "padding", 0);
+    if (pad > 0) h += pad * 2;
+    if (obj.get("children")) |ch| switch (ch) {
+        .array => |arr| {
+            for (arr.items, 0..) |child, ci| {
+                h += puiMeasure(child, w);
+                if (ci + 1 < arr.items.len) h += gap;
+            }
+        },
+        else => {},
+    };
+    return h;
+}
+
+fn puiAddHit(app: *App, rect: Rect, kind: u8, id: []const u8, val: []const u8, bval: bool) void {
+    if (app.plugin_ui_hit_count >= app.plugin_ui_hits.len) return;
+    const h = &app.plugin_ui_hits[app.plugin_ui_hit_count];
+    h.* = .{ .rect = rect, .kind = kind, .bool_val = bval };
+    fixedSet(&h.id, &h.id_len, id);
+    fixedSet(&h.val, &h.val_len, val);
+    app.plugin_ui_hit_count += 1;
+}
+
+fn puiDrawWrapped(app: *App, text: []const u8, x: u32, y0: u32, w: u32, color: u32, scale: u32, max_lines: u32) u32 {
+    const lh: u32 = if (scale >= 2) 24 else 18;
+    var line: u32 = 0;
+    var src = text;
+    while (line < max_lines) {
+        var seg_end: usize = 0;
+        while (seg_end < src.len and src[seg_end] != '\n') seg_end += 1;
+        const seg = src[0..seg_end];
+        var off: usize = 0;
+        while (off < seg.len and line < max_lines) {
+            var end = off;
+            var cw: u32 = 0;
+            while (end < seg.len) {
+                const clen = std.unicode.utf8ByteSequenceLength(seg[end]) catch 1;
+                const next = @min(seg.len, end + clen);
+                const cwid = textWidth(seg[end..next], scale);
+                if (cw + cwid > w and end > off) break;
+                cw += cwid;
+                end = next;
+            }
+            if (end == off) break;
+            uiText(app, x, y0 + line * lh, seg[off..end], color, scale);
+            line += 1;
+            off = end;
+        }
+        if (seg.len == 0 and line < max_lines) {
+            line += 1;
+        }
+        if (seg_end >= src.len) break;
+        src = src[seg_end + 1 ..];
+    }
+    if (line == 0) line = 1;
+    return line * lh;
+}
+
+fn puiDrawText(app: *App, text: []const u8, x: u32, y: u32, w: u32, style: []const u8) u32 {
+    var sc: u32 = 1; var col: u32 = 0;
+    puiTextStyle(style, &sc, &col);
+    const lh: u32 = if (sc >= 2) 24 else 18;
+    const lines = puiWrapCount(text, w, sc, 40);
+    _ = puiDrawWrapped(app, text, x, y, w, col, sc, 40);
+    return lines * lh + 4;
+}
+
+fn puiTermCellX(line: []const u8, cells: u32) u32 {
+    var bi: usize = 0;
+    var cell: u32 = 0;
+    while (bi < line.len and cell < cells) {
+        const clen = std.unicode.utf8ByteSequenceLength(line[bi]) catch 1;
+        const next = @min(line.len, bi + clen);
+        const cp = std.unicode.utf8Decode(line[bi..next]) catch 0;
+        const cw: u32 = if (cp >= 0x2E80) 2 else 1;
+        cell += cw;
+        bi = next;
+    }
+    return textWidth(line[0..bi], 1);
+}
+
+fn puiDrawNode(app: *App, v: std.json.Value, x: u32, y: u32, w: u32) u32 {
+    const obj = puiNodeObj(v) orelse return 0;
+    const typ = puiGetStr(obj, "type");
+    const gap = puiGetU32(obj, "gap", 8);
+    if (std.mem.eql(u8, typ, "text")) {
+        return puiDrawText(app, puiGetStr(obj, "text"), x, y, w, puiGetStr(obj, "style"));
+    }
+    if (std.mem.eql(u8, typ, "separator")) {
+        uiRect(app, x, y + 6, w, 1, 0xFF334155);
+        return 14;
+    }
+    if (std.mem.eql(u8, typ, "spacer")) {
+        return puiGetU32(obj, "h", 8);
+    }
+    if (std.mem.eql(u8, typ, "alert")) {
+        const level = puiGetStr(obj, "level");
+        const bg: u32 = if (std.mem.eql(u8, level, "error")) 0xFF3B1D22 else if (std.mem.eql(u8, level, "warning")) 0xFF3A2E18 else if (std.mem.eql(u8, level, "success")) 0xFF143824 else 0xFF16263B;
+        const accent: u32 = if (std.mem.eql(u8, level, "error")) 0xFFEF4444 else if (std.mem.eql(u8, level, "warning")) 0xFFF59E0B else if (std.mem.eql(u8, level, "success")) 0xFF22C55E else 0xFF60A5FA;
+        const text = puiGetStr(obj, "text");
+        const lh: u32 = 18;
+        const lines = puiWrapCount(text, if (w > 16) w - 16 else w, 1, 4);
+        const h = lines * lh + 18;
+        uiRect(app, x, y, w, h, bg);
+        uiStroke(app, .{ .x = x, .y = y, .w = w, .h = h }, 1, accent);
+        uiRect(app, x, y, 4, h, accent);
+        _ = puiDrawWrapped(app, text, x + 12, y + 8, if (w > 24) w - 24 else w, 0xFFE2E8F0, 1, 4);
+        return h;
+    }
+    if (std.mem.eql(u8, typ, "badge")) {
+        const label = puiGetStr(obj, "label");
+        const style = puiGetStr(obj, "style");
+        const tw = textWidth(label, 1);
+        const bw = @min(w, if (tw + 24 > 24) tw + 24 else 32);
+        const bh: u32 = 26;
+        var bg: u32 = 0xFF1E3A5F;
+        var fg: u32 = 0xFFBFDBFE;
+        if (std.mem.eql(u8, style, "success")) { bg = 0xFF14532D; fg = 0xFF86EFAC; }
+        else if (std.mem.eql(u8, style, "warning")) { bg = 0xFF5A3E12; fg = 0xFFFCD34D; }
+        else if (std.mem.eql(u8, style, "danger") or std.mem.eql(u8, style, "error")) { bg = 0xFF5B1A1A; fg = 0xFFFCA5A5; }
+        else if (std.mem.eql(u8, style, "muted")) { bg = 0xFF1E293B; fg = 0xFF94A3B8; }
+        uiRoundRect(app, x, y, bw, bh, 13, bg);
+        uiText(app, x + (if (bw > tw) (bw - tw) / 2 else 2), y + 6, fitTextPrefix(label, if (bw > 8) bw - 8 else bw, 1), fg, 1);
+        return 32;
+    }
+    if (std.mem.eql(u8, typ, "button")) {
+        const id = puiGetStr(obj, "id");
+        const label = puiGetStr(obj, "label");
+        const style = puiGetStr(obj, "style");
+        const h: u32 = 36;
+        const primary = std.mem.eql(u8, style, "primary");
+        const danger = std.mem.eql(u8, style, "danger");
+        const hov = pointerInRect(.{ .x = x, .y = y, .w = w, .h = h }, app.ptr_x, app.ptr_y);
+        const bg: u32 = if (danger) (if (hov) 0xFFDC2626 else 0xFFB91C1C) else if (primary) (if (hov) 0xFF3B82F6 else 0xFF2563EB) else (if (hov) 0xFF334155 else 0xFF273244);
+        uiRoundRect(app, x, y, w, h, 6, bg);
+        uiText(app, x + (if (w > textWidth(label, 1)) (w - @min(textWidth(label, 1), w)) / 2 else 2), y + 10, fitTextPrefix(label, if (w > 8) w - 8 else w, 1), 0xFFF8FAFC, 1);
+        if (id.len > 0) puiAddHit(app, .{ .x = x, .y = y, .w = w, .h = h }, 1, id, "", false);
+        return 38;
+    }
+    if (std.mem.eql(u8, typ, "input")) {
+        const id = puiGetStr(obj, "id");
+        const label = puiGetStr(obj, "label");
+        var val = puiGetStr(obj, "value");
+        const has_label = label.len > 0;
+        if (has_label) {
+            uiText(app, x, y, fitTextPrefix(label, w, 1), 0xFF94A3B8, 1);
+        }
+        const by = if (has_label) y + 20 else y;
+        const h: u32 = 32;
+        const focused = app.plugin_ui_editing and std.mem.eql(u8, fixedSlice(&app.plugin_ui_edit_id, app.plugin_ui_edit_id_len), id);
+        if (focused) val = app.plugin_ui_edit_buf[0..app.plugin_ui_edit_len];
+        uiRect(app, x, by, w, h, if (focused) 0xFF111C2E else 0xFF0F1622);
+        uiStroke(app, .{ .x = x, .y = by, .w = w, .h = h }, if (focused) 2 else 1, if (focused) 0xFF60A5FA else 0xFF334155);
+        const shown = if (val.len == 0) puiGetStr(obj, "placeholder") else val;
+        const col: u32 = if (val.len == 0) 0xFF64748B else 0xFFE2E8F0;
+        uiText(app, x + 10, by + 9, fitTextPrefix(shown, if (w > 20) w - 20 else w, 1), col, 1);
+        if (id.len > 0) puiAddHit(app, .{ .x = x, .y = by, .w = w, .h = h }, 2, id, val, false);
+        return if (has_label) 54 else 38;
+    }
+    if (std.mem.eql(u8, typ, "checkbox") or std.mem.eql(u8, typ, "switch")) {
+        const id = puiGetStr(obj, "id");
+        const label = puiGetStr(obj, "label");
+        const checked = puiGetBool(obj, "checked", false);
+        const box: u32 = 20;
+        uiRect(app, x, y + 4, box, box, if (checked) 0xFF2563EB else 0xFF0F1622);
+        uiStroke(app, .{ .x = x, .y = y + 4, .w = box, .h = box }, 1, if (checked) 0xFF60A5FA else 0xFF475569);
+        if (checked) uiText(app, x + 4, y + 6, "✓", 0xFFFFFFFF, 1);
+        if (label.len > 0) uiText(app, x + box + 10, y + 6, fitTextPrefix(label, if (w > box + 14) w - box - 14 else w, 1), 0xFFE2E8F0, 1);
+        if (id.len > 0) puiAddHit(app, .{ .x = x, .y = y, .w = w, .h = 30 }, 3, id, "", checked);
+        return 32;
+    }
+    if (std.mem.eql(u8, typ, "progress")) {
+        const label = puiGetStr(obj, "label");
+        var val = puiGetF32(obj, "value", 0);
+        if (val < 0) val = 0;
+        if (val > 1) val = 1;
+        uiText(app, x, y, fitTextPrefix(label, if (w > 80) w - 80 else w, 1), 0xFFCBD5E1, 1);
+        const pct: u32 = @intFromFloat(val * 100.0);
+        var pb: [16]u8 = undefined;
+        const px: u32 = if (w > 54) x + w - 54 else x;
+        uiText(app, px, y, std.fmt.bufPrint(&pb, "{d}%", .{pct}) catch "", 0xFF94A3B8, 1);
+        const by = y +| 20;
+        uiRect(app, x, by, w, 12, 0xFF0B1220);
+        uiStroke(app, .{ .x = x, .y = by, .w = w, .h = 12 }, 1, 0xFF2A3648);
+        const fw: u32 = if (w > 4) ((w - 4) * pct) / 100 else 0;
+        if (fw > 0) uiRect(app, x +| 2, by +| 2, fw, 8, 0xFF3B82F6);
+        return 42;
+    }
+    if (std.mem.eql(u8, typ, "kv")) {
+        var yy = y + 4;
+        if (obj.get("items")) |it| switch (it) {
+            .array => |arr| {
+                for (arr.items) |item| {
+                    const io = puiNodeObj(item) orelse continue;
+                    const k = puiGetStr(io, "key");
+                    const val = puiGetStr(io, "value");
+                    uiText(app, x, yy, fitTextPrefix(k, w / 3, 1), 0xFF94A3B8, 1);
+                    uiText(app, x + w / 3 + 8, yy, fitTextPrefix(val, if (w > w / 3 + 8) w - w / 3 - 8 else w, 1), 0xFFE2E8F0, 1);
+                    yy += 24;
+                }
+            },
+            else => {},
+        };
+        return (yy - y) + 4;
+    }
+    if (std.mem.eql(u8, typ, "list")) {
+        var yy = y + 2;
+        const selected = puiGetStr(obj, "selected");
+        if (obj.get("items")) |it| switch (it) {
+            .array => |arr| {
+                for (arr.items, 0..) |item, ii| {
+                    const io = puiNodeObj(item) orelse continue;
+                    const title = puiGetStr(io, "title");
+                    const sub = puiGetStr(io, "subtitle");
+                    const iid = puiGetStr(io, "id");
+                    const sel = selected.len > 0 and iid.len > 0 and std.mem.eql(u8, iid, selected);
+                    uiRect(app, x, yy, w, 28, if (sel) 0xFF1E3A5F else if (ii % 2 == 0) 0xFF101827 else 0xFF0D1420);
+                    if (sel) uiRect(app, x, yy, 3, 28, 0xFF60A5FA);
+                    uiText(app, x + 8, yy + 6, fitTextPrefix(title, if (w > 16) w / 2 else w, 1), if (sel) 0xFFFFFFFF else 0xFFE2E8F0, 1);
+                    if (sub.len > 0) uiText(app, x + w / 2 + 8, yy + 6, fitTextPrefix(sub, if (w > w / 2 + 16) w - w / 2 - 16 else w, 1), 0xFF94A3B8, 1);
+                    if (iid.len > 0) puiAddHit(app, .{ .x = x, .y = yy, .w = w, .h = 28 }, 4, iid, iid, false);
+                    yy += 28;
+                }
+            },
+            else => {},
+        };
+        return (yy - y) + 4;
+    }
+    if (std.mem.eql(u8, typ, "textarea")) {
+        const text = puiGetStr(obj, "value");
+        const h = puiGetU32(obj, "h", 180);
+        uiRect(app, x, y, w, h, 0xFF0B1020);
+        uiStroke(app, .{ .x = x, .y = y, .w = w, .h = h }, 1, 0xFF334155);
+        const max_lines: u32 = if (h > 16) (h - 16) / 18 else 0;
+        _ = puiDrawWrapped(app, text, x + 8, y + 8, if (w > 16) w - 16 else w, 0xFFD1FAE5, 1, max_lines);
+        return h;
+    }
+    if (std.mem.eql(u8, typ, "terminal")) {
+        const id = puiGetStr(obj, "id");
+        const cols: u32 = @max(1, @min(puiGetU32(obj, "cols", 80), 200));
+        const rows: u32 = @max(1, @min(puiGetU32(obj, "rows", 24), 80));
+        const bw = @min(w, cols *| 9 +| 16);
+        const bh = rows *| 18 +| 16;
+        uiRect(app, x, y, bw, bh, 0xFF05080F);
+        uiStroke(app, .{ .x = x, .y = y, .w = bw, .h = bh }, 1, 0xFF334155);
+        const ix = x + 8;
+        const iy = y + 8;
+        // background/style runs first
+        if (obj.get("runs")) |rv| switch (rv) {
+            .array => |runs| {
+                var ri: usize = 0;
+                while (ri < runs.items.len and ri < 8000) : (ri += 1) {
+                    const ro = puiNodeObj(runs.items[ri]) orelse continue;
+                    const ry = puiGetU32(ro, "y", 9999);
+                    const rx = puiGetU32(ro, "x", 0);
+                    const rn = puiGetU32(ro, "n", 0);
+                    if (ry >= rows or rn == 0 or rx >= cols) continue;
+                    const flags = puiGetU32(ro, "flags", 0);
+                    var bg = puiGetU32(ro, "bg", 0);
+                    var fg = puiGetU32(ro, "fg", 0);
+                    if ((flags & 4) != 0) { const t = fg; fg = bg; bg = t; }
+                    if (bg != 0) uiRect(app, ix +| rx *| 9, iy +| ry *| 18, @min(rn, cols - rx) *| 9, 18, 0xFF000000 | (bg & 0xFFFFFF));
+                    if (fg != 0) if (obj.get("lines")) |lv| switch (lv) {
+                        .array => |lines| {
+                            if (ry < lines.items.len) {
+                                var line: []const u8 = switch (lines.items[ry]) { .string => |ls| ls, else => "" };
+                                // slice approximate cell range
+                                var cell: u32 = 0;
+                                var start_byte: usize = 0;
+                                var end_byte: usize = line.len;
+                                var bi: usize = 0;
+                                var found_start = false;
+                                while (bi < line.len) {
+                                    if (cell >= rx and !found_start) { start_byte = bi; found_start = true; }
+                                    if (cell >= rx + rn) { end_byte = bi; break; }
+                                    const clen = std.unicode.utf8ByteSequenceLength(line[bi]) catch 1;
+                                    const cp = std.unicode.utf8Decode(line[bi..@min(line.len, bi + clen)]) catch 0;
+                                    const cw: u32 = if (cp >= 0x2E80) 2 else 1;
+                                    cell += cw;
+                                    bi += clen;
+                                }
+                                if (found_start and start_byte < end_byte) {
+                                    const line_all: []const u8 = switch (lines.items[ry]) { .string => |ls| ls, else => "" };
+                                    uiText(app, ix +| puiTermCellX(line_all, rx), iy +| ry *| 18, line[start_byte..end_byte], 0xFF000000 | (fg & 0xFFFFFF), 1);
+                                }
+                                if ((flags & 2) != 0) uiRect(app, ix +| rx *| 9, iy +| ry *| 18 +| 16, @min(rn, cols - rx) *| 9, 1, 0xFF000000 | (fg & 0xFFFFFF));
+                            }
+                        },
+                        else => {},
+                    };
+                }
+            },
+            else => {},
+        };
+        // text lines (default colour)
+        if (obj.get("lines")) |lv| switch (lv) {
+            .array => |lines| {
+                var row: u32 = 0;
+                while (row < rows and row < lines.items.len) : (row += 1) {
+                    const line: []const u8 = switch (lines.items[row]) { .string => |ls| ls, else => "" };
+                    if (line.len > 0) {
+                        const ty64: u64 = @as(u64, iy) + @as(u64, row) * 18;
+                        if (ty64 > @as(u64, app.ch)) {
+                            std.debug.print("pui terminal: invalid row y={d} (iy={d} row={d} ix={d} cols={d} rows={d} content_y={d})\n", .{ ty64, iy, row, ix, cols, rows, pluginUiModalContentRect(app).y });
+                            return bh;
+                        }
+                        uiText(app, ix, @intCast(ty64), fitTextPrefix(line, cols * 9, 1), 0xFFD1D5DB, 1);
+                    }
+                }
+            },
+            else => {},
+        };
+        const cx = puiGetU32(obj, "cursor_x", 0);
+        const cy = puiGetU32(obj, "cursor_y", 0);
+        const cvis = puiGetBool(obj, "cursor_visible", true);
+        if (cvis and cx < cols and cy < rows) {
+            const cy64: u64 = @as(u64, iy) + @as(u64, cy) * 18;
+            if (cy64 + 18 <= @as(u64, app.ch)) {
+                var cline: []const u8 = "";
+                if (obj.get("lines")) |lv| switch (lv) {
+                    .array => |lines| if (cy < lines.items.len) { cline = switch (lines.items[cy]) { .string => |ls| ls, else => "" }; },
+                    else => {},
+                };
+                const cxpx = ix +| puiTermCellX(cline, cx);
+                const cr = Rect{ .x = cxpx, .y = @intCast(cy64), .w = 9, .h = 18 };
+                uiStroke(app, cr, 2, 0xFF93C5FD);
+            }
+        }
+        if (id.len > 0) {
+            puiAddHit(app, .{ .x = x, .y = y, .w = bw, .h = bh }, 5, id, "", false);
+            fixedSet(&app.plugin_ui_term_id, &app.plugin_ui_term_id_len, id);
+        }
+        return bh;
+    }
+    if (std.mem.eql(u8, typ, "card")) {
+        const pad = puiGetU32(obj, "padding", 12);
+        const h = puiMeasure(v, w);
+        uiRect(app, x, y, w, h, 0xFF0F1622);
+        uiStroke(app, .{ .x = x, .y = y, .w = w, .h = h }, 1, 0xFF2A3648);
+        uiRect(app, x, y, 4, h, 0xFF3B82F6);
+        var yy = y + pad;
+        const iw = if (w > pad * 2) w - pad * 2 else w;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                for (arr.items, 0..) |child, ci| {
+                    const chh = puiDrawNode(app, child, x + pad, yy, iw);
+                    yy += chh;
+                    if (ci + 1 < arr.items.len) yy += gap;
+                }
+            },
+            else => {},
+        };
+        return h;
+    }
+    if (std.mem.eql(u8, typ, "row")) {
+        var maxh: u32 = 0;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                const n: u32 = @intCast(arr.items.len);
+                const total_gap: u32 = if (n > 1) gap *| (n - 1) else 0;
+                var fixed_w: u32 = 0;
+                var grow_count: u32 = 0;
+                for (arr.items) |child| {
+                    const co = puiNodeObj(child) orelse continue;
+                    const cw = if (co.get("w")) |wv| switch (wv) { .integer => |i| @as(u32, if (i > 0) @intCast(i) else 0), else => 0 } else 0;
+                    if (cw > 0) fixed_w = fixed_w +| cw else grow_count +|= 1;
+                }
+                const remain: u32 = if (w > total_gap +| fixed_w) w - total_gap - fixed_w else 0;
+                const grow_w: u32 = if (grow_count > 0) remain / grow_count else 0;
+                var xx = x;
+                for (arr.items) |child| {
+                    const co = puiNodeObj(child) orelse continue;
+                    const cw0 = if (co.get("w")) |wv| switch (wv) { .integer => |i| @as(u32, if (i > 0) @intCast(i) else 0), else => 0 } else 0;
+                    const cw = if (cw0 > 0) cw0 else grow_w;
+                    const chh = puiDrawNode(app, child, xx, y, cw);
+                    maxh = @max(maxh, chh);
+                    xx = xx +| cw +| gap;
+                }
+            },
+            else => {},
+        };
+        return maxh;
+    }
+    if (std.mem.eql(u8, typ, "scroll")) {
+        const h = puiGetU32(obj, "h", 180);
+        uiRect(app, x, y, w, h, 0xFF0B1220);
+        uiStroke(app, .{ .x = x, .y = y, .w = w, .h = h }, 1, 0xFF2A3648);
+        const iw = if (w > 16) w - 16 else w;
+        var total_h: u32 = 12;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                for (arr.items, 0..) |child, ci| {
+                    total_h +|= puiMeasure(child, iw);
+                    if (ci + 1 < arr.items.len) total_h +|= gap;
+                }
+            },
+            else => {},
+        };
+        const max_scroll: i32 = if (total_h > h) @intCast(total_h - h) else 0;
+        if (app.plugin_ui_scroll < 0) app.plugin_ui_scroll = 0;
+        if (app.plugin_ui_scroll > max_scroll) app.plugin_ui_scroll = max_scroll;
+        const old_clip = app.pui_clip;
+        app.pui_clip = .{ .x = x + 1, .y = y + 1, .w = if (w > 2) w - 2 else w, .h = if (h > 2) h - 2 else h };
+        var yy_i: i32 = @as(i32, @intCast(y + 6)) - app.plugin_ui_scroll;
+        if (obj.get("children")) |ch| switch (ch) {
+            .array => |arr| {
+                for (arr.items, 0..) |child, ci| {
+                    const chh: i32 = @intCast(puiMeasure(child, iw));
+                    if (yy_i + chh > @as(i32, @intCast(y + 2)) and yy_i < @as(i32, @intCast(y + h - 2))) {
+                        _ = puiDrawNode(app, child, x + 8, @intCast(yy_i), iw);
+                    }
+                    yy_i += chh;
+                    if (ci + 1 < arr.items.len) yy_i += @intCast(gap);
+                }
+            },
+            else => {},
+        };
+        app.pui_clip = old_clip;
+        if (max_scroll > 0) {
+            const track_x = x + w - 7;
+            const track_h = if (h > 16) h - 12 else h;
+            uiRect(app, track_x, y + 6, 4, track_h, 0xFF1A2332);
+            var thumb_h: u32 = if (total_h > 0) (track_h * h) / total_h else track_h;
+            if (thumb_h < 18) thumb_h = 18;
+            if (thumb_h > track_h) thumb_h = track_h;
+            const avail = if (track_h > thumb_h) track_h - thumb_h else 0;
+            const thumb_y = y + 6 + @as(u32, @intCast(@divTrunc(@as(i64, avail) * app.plugin_ui_scroll, @as(i64, max_scroll))));
+            uiRect(app, track_x, thumb_y, 4, thumb_h, 0xFF60A5FA);
+        }
+        return h;
+    }
+    // column or unknown
+    const pad = puiGetU32(obj, "padding", 0);
+    const iw = if (w > pad * 2) w - pad * 2 else w;
+    var yy = y + pad;
+    if (obj.get("children")) |ch| switch (ch) {
+        .array => |arr| {
+            for (arr.items, 0..) |child, ci| {
+                const chh = puiDrawNode(app, child, x +| pad, yy, iw);
+                yy = yy +| chh;
+                if (ci + 1 < arr.items.len) yy = yy +| gap;
+            }
+        },
+        else => {},
+    };
+    return (yy - y) + pad;
+}
+
+fn pluginUiModalContentRect(app: *const App) Rect {
+    const r = modalRect(app);
+    const pad: u32 = 28;
+    return .{ .x = r.x + pad, .y = r.y + 64, .w = r.w - 2 * pad, .h = r.h - 80 };
+}
+
+fn pluginUiCloseRect(app: *const App) Rect {
+    const r = modalRect(app);
+    return .{ .x = r.x + r.w - 44, .y = r.y + 12, .w = 30, .h = 28 };
+}
+
+fn drawPluginUiModal(app: *App, r: Rect, pad: u32) void {
+    _ = pad;
+    const content = pluginUiModalContentRect(app);
+    app.plugin_ui_hit_count = 0;
+    app.plugin_ui_term_id_len = 0;
+    app.pui_clip = null;
+    // clickable close button in title bar
+    const cr = pluginUiCloseRect(app);
+    uiRoundRect(app, cr.x, cr.y, cr.w, cr.h, 6, if (pointerInRect(cr, app.ptr_x, app.ptr_y)) 0xFF7F1D1D else 0xFF334155);
+    uiText(app, cr.x + 11, cr.y + 6, "X", 0xFFF8FAFC, 1);
+
+    if (app.plugin_ui_root) |root| {
+        _ = puiDrawNode(app, root, content.x, content.y + 2, content.w);
+    } else {
+        uiText(app, content.x + 8, content.y + 24, "正在等待插件界面…", 0xFF94A3B8, 2);
+        uiText(app, content.x + 8, content.y + 58, fitTextPrefix("插件通过 NDJSON 输出声明式 UI 视图树", content.w, 1), 0xFF64748B, 1);
+    }
+    if (app.plugin_ui_msg_len > 0) {
+        const col: u32 = if (app.plugin_ui_msg_err) 0xFFFCA5A5 else 0xFFBFDBFE;
+        const bg: u32 = if (app.plugin_ui_msg_err) 0xFF3B1D22 else 0xFF16263B;
+        const bh: u32 = 34;
+        const by = r.y + r.h - bh - 28;
+        uiRect(app, content.x, by, content.w, bh, bg);
+        uiStroke(app, .{ .x = content.x, .y = by, .w = content.w, .h = bh }, 1, if (app.plugin_ui_msg_err) 0xFFEF4444 else 0xFF3B82F6);
+        uiText(app, content.x + 12, by + 9, fitTextPrefix(app.plugin_ui_msg[0..app.plugin_ui_msg_len], content.w - 24, 1), col, 1);
+    }
+}
+
+fn pluginUiCommitEdit(app: *App) void {
+    if (!app.plugin_ui_editing) return;
+    const id = app.plugin_ui_edit_id[0..app.plugin_ui_edit_id_len];
+    const val = app.plugin_ui_edit_buf[0..app.plugin_ui_edit_len];
+    app.plugin_ui_editing = false;
+    puiSendEvent(app, id, "change", val, null);
+    app.need_redraw = true;
+}
+
+fn pluginUiClick(app: *App, x: i32, y: i32) void {
+    if (pointerInRect(pluginUiCloseRect(app), x, y)) {
+        closeModal(app);
+        return;
+    }
+    const content = pluginUiModalContentRect(app);
+    if (!pointerInRect(content, x, y)) return;
+    var hit_len = app.plugin_ui_hit_count;
+    // clicking outside the currently edited input commits it first
+    if (app.plugin_ui_editing) {
+        var same = false;
+        var k: usize = 0;
+        while (k < hit_len) : (k += 1) {
+            const h = &app.plugin_ui_hits[k];
+            if (h.kind == 2 and pointerInRect(h.rect, x, y) and std.mem.eql(u8, fixedSlice(&h.id, h.id_len), fixedSlice(&app.plugin_ui_edit_id, app.plugin_ui_edit_id_len))) {
+                same = true;
+                break;
+            }
+        }
+        if (!same) pluginUiCommitEdit(app);
+    }
+    hit_len = app.plugin_ui_hit_count;
+    var i: usize = hit_len;
+    while (i > 0) {
+        i -= 1;
+        const h = &app.plugin_ui_hits[i];
+        if (!pointerInRect(h.rect, x, y)) continue;
+        const id = h.id[0..h.id_len];
+        if (h.kind == 1) {
+            puiSendEvent(app, id, "click", null, null);
+        } else if (h.kind == 2) {
+            app.plugin_ui_editing = true;
+            fixedSet(&app.plugin_ui_edit_id, &app.plugin_ui_edit_id_len, id);
+            const n = @min(h.val_len, app.plugin_ui_edit_buf.len);
+            @memcpy(app.plugin_ui_edit_buf[0..n], h.val[0..n]);
+            app.plugin_ui_edit_len = n;
+        } else if (h.kind == 3) {
+            puiSendEvent(app, id, "change", null, !h.bool_val);
+        } else if (h.kind == 4) {
+            puiSendEvent(app, id, "click", h.val[0..h.val_len], null);
+        } else if (h.kind == 5) {
+            app.plugin_ui_editing = false;
+            const bx: i32 = @intCast(h.rect.x + 8);
+            const by: i32 = @intCast(h.rect.y + 8);
+            const col: i32 = @max(0, @divTrunc(x - bx, 9));
+            const row: i32 = @max(0, @divTrunc(y - by, 18));
+            var vb: [32]u8 = undefined;
+            const vs = std.fmt.bufPrint(&vb, "{d},{d}", .{ col, row }) catch "";
+            puiSendEvent(app, id, "click", vs, null);
+        }
+        app.need_redraw = true;
+        return;
+    }
+}
+
+fn puiSendTermKey(app: *App, name: []const u8) void {
+    if (app.plugin_ui_term_id_len == 0) return;
+    puiSendEvent(app, app.plugin_ui_term_id[0..app.plugin_ui_term_id_len], "key", name, null);
+    app.need_redraw = true;
+}
+
+fn pluginUiKeyEvent(app: *App, key: u32) bool {
+    if (app.plugin_ui_editing) {
+        if (key == c.KEY_ESC) {
+            app.plugin_ui_editing = false;
+            return true;
+        }
+        if (key == c.KEY_BACKSPACE) {
+            if (app.plugin_ui_edit_len > 0) app.plugin_ui_edit_len -= 1;
+            app.need_redraw = true;
+            return true;
+        }
+        if (key == c.KEY_ENTER or key == c.KEY_KPENTER) {
+            pluginUiCommitEdit(app);
+            return true;
+        }
+        if (keyToChar(@intCast(key), app.shift_down)) |ch| {
+            if (app.plugin_ui_edit_len + 1 < app.plugin_ui_edit_buf.len) {
+                app.plugin_ui_edit_buf[app.plugin_ui_edit_len] = ch;
+                app.plugin_ui_edit_len += 1;
+                app.need_redraw = true;
+            }
+        }
+        return true;
+    }
+    if (app.plugin_ui_term_id_len > 0) {
+        if (app.ctrl_down and key >= c.KEY_A and key <= c.KEY_Z) {
+            var cb: [8]u8 = undefined;
+            const cs = std.fmt.bufPrint(&cb, "Ctrl-{c}", .{@as(u8, @intCast(key - c.KEY_A + 'A'))}) catch return true;
+            puiSendTermKey(app, cs);
+            return true;
+        }
+        switch (key) {
+            c.KEY_UP => { puiSendTermKey(app, "Up"); return true; },
+            c.KEY_DOWN => { puiSendTermKey(app, "Down"); return true; },
+            c.KEY_LEFT => { puiSendTermKey(app, "Left"); return true; },
+            c.KEY_RIGHT => { puiSendTermKey(app, "Right"); return true; },
+            c.KEY_HOME => { puiSendTermKey(app, "Home"); return true; },
+            c.KEY_END => { puiSendTermKey(app, "End"); return true; },
+            c.KEY_PAGEUP => { puiSendTermKey(app, "PgUp"); return true; },
+            c.KEY_PAGEDOWN => { puiSendTermKey(app, "PgDn"); return true; },
+            c.KEY_INSERT => { puiSendTermKey(app, "Insert"); return true; },
+            c.KEY_DELETE => { puiSendTermKey(app, "Delete"); return true; },
+            c.KEY_BACKSPACE => { puiSendTermKey(app, "Backspace"); return true; },
+            c.KEY_TAB => { puiSendTermKey(app, if (app.shift_down) "Shift-Tab" else "Tab"); return true; },
+            c.KEY_ENTER, c.KEY_KPENTER => { puiSendTermKey(app, "Enter"); return true; },
+            c.KEY_ESC => { puiSendTermKey(app, "Esc"); return true; },
+            c.KEY_F1 => { puiSendTermKey(app, "F1"); return true; },
+            c.KEY_F2 => { puiSendTermKey(app, "F2"); return true; },
+            c.KEY_F3 => { puiSendTermKey(app, "F3"); return true; },
+            c.KEY_F4 => { puiSendTermKey(app, "F4"); return true; },
+            c.KEY_F5 => { puiSendTermKey(app, "F5"); return true; },
+            c.KEY_F6 => { puiSendTermKey(app, "F6"); return true; },
+            c.KEY_F7 => { puiSendTermKey(app, "F7"); return true; },
+            c.KEY_F8 => { puiSendTermKey(app, "F8"); return true; },
+            c.KEY_F9 => { puiSendTermKey(app, "F9"); return true; },
+            c.KEY_F10 => { puiSendTermKey(app, "F10"); return true; },
+            c.KEY_F11 => { puiSendTermKey(app, "F11"); return true; },
+            c.KEY_F12 => { puiSendTermKey(app, "F12"); return true; },
+            else => {},
+        }
+        if (keyToChar(@intCast(key), app.shift_down)) |ch| {
+            var sb = [_]u8{ch};
+            puiSendTermKey(app, sb[0..1]);
+        }
+        return true;
+    }
+    if (key == c.KEY_ESC) {
+        closeModal(app);
+        return true;
+    }
+    return true;
+}
+
 // ---------- main tick ----------
 
 fn procCpuTicks() u64 {
@@ -7996,12 +9259,24 @@ fn tick(ud: ?*anyopaque) callconv(.c) c_int {
     const app: *App = @ptrCast(@alignCast(ud.?));
     if (app.gpu) c.zgpu_poll();
     pluginPoll(app);
+    pluginUiPoll(app);
     terminalTick(app);
     vmmPoll(app);
     refreshSysInfo(app, false);
     processPendingDelete(app);
     ensureDisplayConnections(app);
+    for (0..app.count) |i| {
+        if (app.vms[i].display) |ed| c.zdisplay_poll(ed);
+    }
     pollInputs(app);
+    if (app.guest_abs_pending) {
+        const now_abs = nowMs();
+        if (now_abs - app.guest_abs_last_ms >= 8) {
+            app.guest_abs_pending = false;
+            app.guest_abs_last_ms = now_abs;
+            sendPointerAbsNow(app);
+        }
+    }
     if (app.power_pending) {
         // the VMM closes its control socket once every guest has exited
         if (app.vmm_fd < 0 or nowMs() >= app.power_deadline_ms) finishPower(app);
@@ -8018,11 +9293,11 @@ fn tick(ud: ?*anyopaque) callconv(.c) c_int {
         const vm = &app.vms[i];
         if (vm.dirty) {
             vm.dirty = false;
-            need = true;
+            if (!app.layout_focus or i == app.focused) need = true;
         }
         if (vm.cursor_moved) {
             vm.cursor_moved = false;
-            if (guestCursorOnScreen(app, i)) need = true;
+            if ((!app.layout_focus or i == app.focused) and guestCursorOnScreen(app, i)) need = true;
         }
     }
     for (app.snapshots) |*snap| {
@@ -8235,6 +9510,8 @@ pub fn main(init: std.process.Init) !void {
         .opts = opts,
         .vms = try arena.alloc(Slot, 9),
     };
+    app.plugin_ui_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    app.input_mon = c.zvmm_path_exists("/tmp/zvmm-input-mon") == 1;
     for (app.vms, 0..) |*slot, idx| {
         slot.* = .{ .index = @intCast(idx) };
     }
@@ -8338,6 +9615,10 @@ pub fn main(init: std.process.Init) !void {
         scanInputs(app);
     }
     app.last_scan_ms = nowMs();
+
+    // Restart the UI process if a display/update backlog ever grows past a
+    // safe limit; VMs and VMM stay alive and the init respawn loop reconnects.
+    c.zvmm_start_watchdog(320);
 
     refreshSysInfo(app, true);
     app.start_ms = nowMs();

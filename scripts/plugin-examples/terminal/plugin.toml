@@ -1,0 +1,14 @@
+id = "terminal"
+name = "终端"
+version = "3.0.0"
+api = 2
+min_host = "v60"
+entry = "bin/run"
+category = "工具"
+icon = "terminal"
+description = "交互式 PTY 终端（libvterm + Zig PTY）"
+
+[ui]
+title = "终端"
+width = 828
+height = 690

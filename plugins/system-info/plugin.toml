@@ -1,0 +1,14 @@
+id = "system-info"
+name = "系统信息"
+version = "2.1.0"
+api = 2
+min_host = "v60"
+entry = "bin/run"
+category = "工具"
+icon = "info"
+description = "主机、资源与虚拟机状态总览"
+
+[ui]
+title = "系统信息"
+width = 780
+height = 660

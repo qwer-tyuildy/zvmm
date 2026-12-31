@@ -75,8 +75,10 @@ else
 fi
 cp "$ROOT/scripts/zvmm-update.sh" "$R/usr/bin/zvmm-update"
 if [ -d "$ROOT/scripts/plugin-examples" ]; then
-    mkdir -p "$R/usr/share/zvmm/plugin-examples"
+    mkdir -p "$R/usr/share/zvmm/plugin-examples" "$R/usr/share/zvmm/sdk"
     cp -a "$ROOT/scripts/plugin-examples/." "$R/usr/share/zvmm/plugin-examples/"
+    cp -a "$ROOT/sdk/zvmm_ui.h" "$ROOT/sdk/zvmm_ui.c" "$R/usr/share/zvmm/sdk/"
+    "$ROOT/scripts/build_plugins.sh" "$R/usr/share/zvmm/plugin-examples" >/dev/null
 fi
 chmod +x "$R/usr/bin/zvmm-update"
 cp /usr/bin/dbus-daemon "$R/usr/bin/dbus-daemon"
@@ -125,6 +127,13 @@ copy_tool /usr/bin/sdptool /usr/bin/sdptool
 copy_tool /usr/bin/rfcomm /usr/bin/rfcomm
 copy_tool /usr/bin/gatttool /usr/bin/gatttool
 copy_tool /usr/bin/obexctl /usr/bin/obexctl
+# Interactive terminal utilities (nano/curl/htop) + terminal database / CA / syntax
+copy_tool /usr/bin/nano /usr/bin/nano
+copy_tool /usr/bin/curl /usr/bin/curl
+copy_tool /usr/bin/htop /usr/bin/htop
+if [ -d /usr/share/terminfo ]; then mkdir -p "$R/usr/share/terminfo"; cp -a /usr/share/terminfo/. "$R/usr/share/terminfo/"; fi
+if [ -d /usr/share/nano ]; then mkdir -p "$R/usr/share/nano"; cp -a /usr/share/nano/. "$R/usr/share/nano/"; fi
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then mkdir -p "$R/etc/ssl/certs"; cp -L /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt"; fi
 copy_tool /usr/libexec/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd
 mkdir -p "$R/usr/sbin"
 ln -sfn ../libexec/bluetooth/bluetoothd "$R/usr/sbin/bluetoothd"
@@ -154,6 +163,7 @@ for lib in $(collect_libs /usr/bin/busybox /usr/bin/dbus-daemon /usr/bin/qemu-sy
         /usr/sbin/iw /usr/sbin/wpa_supplicant /usr/sbin/wpa_cli /usr/sbin/rfkill /usr/bin/wpa_passphrase \
         /usr/bin/bluetoothctl /usr/bin/btmgmt /usr/bin/hciconfig /usr/bin/hcitool /usr/libexec/bluetooth/bluetoothd \
         /usr/bin/btmon /usr/bin/l2ping /usr/bin/sdptool /usr/bin/rfcomm \
+        /usr/bin/nano /usr/bin/curl /usr/bin/htop \
         "$ROOT/zig-out/bin/zvmm" "$ROOT/zig-out/bin/zvmm-vmm"); do
     copy_lib "$R" "$lib"
 done
@@ -629,9 +639,35 @@ if [ -n "$NETIF" ]; then
 else
     echo "APPLIANCE: no network interface found"
 fi
+# Optional additional host interfaces managed by the network plugin (interfaces.conf).
+IFCFG=/mnt/appdata/config/interfaces.conf
+if [ -f "$IFCFG" ]; then
+    if [ ! -f /run/udhcpc-noroute.script ]; then
+        printf '%s\n' '#!/bin/busybox sh' 'case "$1" in' ' bound|renew)' '  if [ -n "$mask" ] && [ "${mask#*.}" = "$mask" ]; then /bin/busybox ip addr add "$ip/$mask" dev "$interface" 2>/dev/null || true; else /bin/busybox ifconfig "$interface" "$ip" netmask "${mask:-255.255.255.0}" up 2>/dev/null || true; fi' '  /bin/busybox ip link set "$interface" up 2>/dev/null || true ;;' 'esac' > /run/udhcpc-noroute.script
+        /bin/busybox chmod +x /run/udhcpc-noroute.script
+    fi
+    IFNAMES=$(/bin/busybox sed -n 's/^if\.\([^.]*\)\.mode=.*/\1/p' "$IFCFG" | /bin/busybox sort -u)
+    for _dev in $IFNAMES; do
+        case "$_dev" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
+        [ "$_dev" = "$NETIF" ] && continue
+        _mode=$(/bin/busybox grep "^if\.$_dev\.mode=" "$IFCFG" 2>/dev/null | /bin/busybox tail -1 | /bin/busybox cut -d= -f2-)
+        _addr=$(/bin/busybox grep "^if\.$_dev\.addr=" "$IFCFG" 2>/dev/null | /bin/busybox tail -1 | /bin/busybox cut -d= -f2-)
+        case "$_mode" in
+            static)
+                case "$_addr" in ""|*[!0-9./]*) ;; *) /bin/busybox ip link set dev "$_dev" up 2>/dev/null; /bin/busybox ip addr flush dev "$_dev" 2>/dev/null; /bin/busybox ip addr add "$_addr" dev "$_dev" 2>/dev/null; /bin/busybox ip link set dev "$_dev" up 2>/dev/null ;; esac
+                ;;
+            dhcp)
+                /bin/busybox ip link set dev "$_dev" up 2>/dev/null
+                ( /bin/busybox udhcpc -i "$_dev" -n -q -t 5 -T 1 -s /run/udhcpc-noroute.script > /run/udhcpc-$_dev.log 2>&1 & )
+                ;;
+        esac
+    done
+    echo "APPLIANCE: applied additional interfaces: $(printf '%s ' $IFNAMES)"
+fi
+# zvmm-debugd (port 1234) is enabled by default; the UI Debug button can still
+# stop/start it on demand via zvmm_debugd_stop()/zvmm_debugd_start().
 /usr/bin/zvmm-debugd --port 1234 > /run/zvmm-debugd.log 2>&1 &
-DEBUGD_PID=$!
-echo "APPLIANCE: debugd started on port 1234 pid=$DEBUGD_PID"
+echo "APPLIANCE: debugd started on port 1234"
 # Dynamic plugin host: user-space plugins live on the persistent data disk.
 /bin/busybox mkdir -p /run/zvmm /mnt/appdata/plugins /mnt/appdata/logs/plugins 2>/dev/null || true
 /usr/bin/zvmm-plugind --plugins-dir /mnt/appdata/plugins --socket /run/zvmm/plugin.sock \
@@ -825,7 +861,7 @@ if [ "$KEEPALIVE" = 1 ]; then
     fi
     phase init_done
     echo "APPLIANCE_INIT_DONE"
-    echo "APPLIANCE: keepalive enabled, staying up (debugd port 1234)"
+    echo "APPLIANCE: keepalive enabled, staying up (debugd on by default)"
     while true; do /bin/busybox sleep 3600; done
 fi
 /usr/bin/zvmmctl --run-dir /run/zvmm shutdown > /out/uki-shutdown.txt 2>&1

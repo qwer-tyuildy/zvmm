@@ -1,0 +1,14 @@
+id = "files"
+name = "文件管理"
+version = "3.0.0"
+api = 2
+min_host = "v60"
+entry = "bin/run"
+category = "工具"
+icon = "files"
+description = "文件浏览、新建、重命名、复制、移动、删除与文本预览"
+
+[ui]
+title = "文件管理"
+width = 940
+height = 680

@@ -37,6 +37,9 @@ ZDisplay *zdisplay_connect(const char *bus_address, const char *bus_name,
                            const char *console_path,
                            const ZDisplayCallbacks *callbacks,
                            char **error_out);
+void zdisplay_set_accept(ZDisplay *disp, int accept);
+void zdisplay_set_cursor_accept(ZDisplay *disp, int accept);
+void zdisplay_poll(ZDisplay *disp);
 void zdisplay_destroy(ZDisplay *disp);
 
 /* Input injection (fire-and-forget async calls on the control connection). */
@@ -61,7 +64,14 @@ int zvmm_system_reboot(void);
 int zvmm_system_poweroff(void);
 char *zvmm_read_file(const char *path, size_t *out_len);
 int zvmm_write_file(const char *path, const char *data, size_t len);
+char *zvmm_read_file_timeout(const char *path, size_t *out_len, int timeout_ms);
+int zvmm_write_file_timeout(const char *path, const char *data, size_t len, int timeout_ms);
 int zvmm_remove_file(const char *path);
+int zvmm_plugin_spawn(const char *dir, const char *entry, const char *id, const char *log_path, int *in_fd_out, int *out_fd_out, int *pid_out);
+int zvmm_plugin_stop(int pid);
+int zvmm_plugin_stop_wait(int pid);
+int zvmm_plugin_reap(int pid);
+int zvmm_plugin_kill(int pid);
 int zvmm_create_disk(const char *path, int size_mb);
 int zvmm_list_dir(const char *path, char *out, size_t cap);
 int zvmm_shell_exec(const char *cmd, char *out, size_t cap, int timeout_ms);
@@ -111,6 +121,7 @@ int zvmm_evdev_relbits(int fd, unsigned char *bits, int nbytes);
 /* Global GLib main loop helpers. tick returns non-zero to stop the loop. */
 typedef int (*ZTickFunc)(void *userdata);
 typedef void (*ZInputNotify)(void *userdata);
+void zvmm_start_watchdog(int max_rss_mb);
 void zmain_run(ZTickFunc tick, void *userdata, int tick_ms);
 void zmain_add_fd(int fd, ZInputNotify cb, void *userdata);
 void zmain_quit(void);

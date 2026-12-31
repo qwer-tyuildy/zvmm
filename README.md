@@ -19,8 +19,9 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 
 - 系统默认不强制 Secure Boot；如启用 Secure Boot，请先把 `images/zvmm-db.cer`
   导入固件信任列表，或暂时关闭 Secure Boot。
-- 首次启动进入 3×3 主界面。默认只预装 1 台虚拟机 `vm1`（Alpine Linux，登录账号
-  `root`，密码在构建镜像时通过 `ROOT_PASSWORD` 环境变量设置），其余 8 格为空位。
+- 首次启动进入 3×3 主界面。使用普通构建脚本可预装 1 台虚拟机 `vm1`（Alpine Linux，登录账号
+  `root`，密码在构建镜像时通过 `ROOT_PASSWORD` 环境变量设置）；使用 `NO_VMS=1` 构建的纯净镜像
+  不带任何虚拟机，9 个槽位全部为空。
 
 ### 首次使用
 
@@ -39,10 +40,10 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 - **右侧边栏**：顶部为系统/槽位/资源状态面板，中部为分组控制按钮，下方为最近事件列表。
 - **控制按钮布局**：
   - **虚拟机**：启动全部、停止全部、重载配置、新建虚拟机
-  - **系统**：重启系统、关机
+  - **系统**：重启系统、关机、重启UI（仅重启 zvmm 前端，不影响 VMM/虚拟机）
   - **工具**：网络、终端、文件
   - 两列紧凑按钮 + 三列工具按钮，深色卡片、彩色图标和悬停高亮。
-- **右上角 Debug 按钮**：绿色表示调试端口 1234 已启用（默认启用），灰色表示已关闭。
+- **右上角 Debug 按钮**：绿色表示调试端口 1234 已启用，灰色表示已关闭；默认开启，点击按钮可停止/重新启动。
 
 ### 键盘与鼠标
 
@@ -63,9 +64,11 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 - 单击虚拟机卡片聚焦，双击进入全屏。
 - 右键虚拟机卡片打开快捷菜单：进入全屏、左右/上下反转、启动/停止、重启客户机、配置、
   创建/恢复快照、克隆、导出、删除。
-- 全屏焦点模式下鼠标为绝对定位并捕获给 guest；返回网格后恢复界面鼠标操作。
-- 切换回 3×3 网格时会强制刷新光标状态并重绘；如遇指针重影或异常，可按 `Host + 0`
-  或 `Esc` 返回网格刷新。
+- 3×3 网格模式**不接收任何 VM 的鼠标指针/光标事件**（`MouseSet` / `CursorDefine` 在显示监听层直接丢弃），只显示网格模式自己的指针。
+- 全屏焦点模式只接收当前聚焦 VM 的指针/光标事件，鼠标绝对定位并捕获给 guest；其它 VM 的指针事件丢弃。
+- 高回报率鼠标（如 1000Hz 游戏鼠标）的绝对位置更新会合并到约 8ms 一次，只发送最新位置，避免 QEMU/D-Bus 输入队列积压导致 guest 光标延迟回放/jitter。
+- 可选诊断：创建 `/tmp/zvmm-input-mon` 后重启 UI，会把输入事件、指针位置、ABS 发送与游标状态写入 `/out/uki-ui.log` 的 `MON ...` 行。
+- 切换回 3×3 网格后恢复网格指针，不显示 guest 光标；如遇异常可按 `Host + 0` 或 `Esc` 返回网格刷新。
 - 空位卡片可点击直接打开「新建虚拟机」对话框。
 
 ### 侧边栏按钮
@@ -79,7 +82,7 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 | 系统 | 重启系统 | 先安全关闭所有虚拟机，再重启 appliance |
 | 系统 | 关机 | 先安全关闭所有虚拟机，再关机 |
 | 工具 | 网络 | 网络管理：主机网络、虚拟网络、Wi-Fi、网络诊断 |
-| 工具 | 终端 | 打开内置 PTY 命令行终端 |
+| 工具 | 终端 | 打开终端插件（libvterm + Zig PTY 交互式 shell） |
 | 工具 | 文件 | 打开文件管理器 |
 
 > 关机/重启会先向 guest 发送 ACPI 电源键（Windows/Linux 安全落盘），
@@ -93,7 +96,7 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 
 - **基本**：名称、内存 MB、vCPU。
 - **存储**：磁盘大小 MB（新建时自动创建 qcow2）、磁盘路径；ISO 安装镜像路径。
-- **显示**：视频模式 `virtio-2d` / `virtio-gl` / `vga`、自动启动。
+- **显示**：视频模式 `virtio-2d` / `virtio-gl` / `virtio-gl-pci` / `vga`、自动启动。
 - **网络**：`tap` / `user` / `none`，SSH 转发端口。
 - **USB/音频**：ALSA 音频设备（如 `plughw:0,0`）、USB 总线列表（如 `7,8`）。
 
@@ -171,10 +174,14 @@ zvmm 是一套裸机 UEFI 直启的多虚拟机桌面系统：主板直接启动
 
 ## 命令行终端
 
-- 侧边栏点击「终端」打开内置终端，使用宿主 PTY 交互 shell。
-- 内置终端与界面使用 **Noto Sans Mono CJK SC** 中文等宽字体，支持中英文和等宽排版。
-- 支持 UTF-8 中文宽字符显示、滚动历史、复制粘贴和常用控制键。
-- 可用于查看日志、编辑 `/mnt/appdata/config` 配置、挂载设备、执行 `zvmmctl` 等命令。
+- 侧边栏点击「终端」打开**终端插件**（`terminal`，API 2）。
+- 终端插件使用 **Zig PTY + libvterm** 实现真实交互式 shell：
+  - PTY 由 Zig 插件创建并管理；
+  - libvterm 负责 VT 解析、光标、颜色、alternate screen；
+  - 宿主通过插件 UI 的 `terminal` 控件绘制字符网格；
+  - 键盘事件（Enter、Backspace、Tab、方向键、Home/End、PgUp/PgDn、Insert/Delete、F1–F12、Ctrl-A..Ctrl-Z、普通字符）通过插件协议发送给 PTY。
+- 可运行 `top`、`vi` 等交互式程序；工作目录默认 `/mnt/appdata`，`TERM=xterm-256color`。
+- 关闭窗口请点击终端窗口标题栏右侧的 `X`（`Esc` 会发送给终端程序）。
 
 ## 虚拟机配置与数据目录
 
@@ -218,7 +225,7 @@ grid = true
 常用 `[[vm]]` 字段：
 
 - `name`（必填）、`memory`、`vcpus`
-- `video = "vga" | "virtio-2d" | "virtio-gl"`
+- `video = "vga" | "virtio-2d" | "virtio-gl" | "virtio-gl-pci"`（`virtio-gl-pci` 面向 Linux 直启，启用 virgl + Venus）
 - `disk`、`disk_if = "ide" | "virtio" | "scsi"`、`cdrom`
 - `network = "none" | "user" | "tap"`、`nic = "virtio" | "e1000"`
 - `hostfwd = ["tcp:127.0.0.1:2202-:22"]`
@@ -292,66 +299,89 @@ overlay_cursor = true
   该模式指针统一显示为标准箭头，适合远程控制/虚拟机桌面，切换回 3×3 网格时前端会强制
   刷新光标和画面。
 
-## 动态插件（zvmm-plugind）
+## 动态插件（zvmm-plugind）与插件 UI SDK
 
-从 v51 起固件内置通用插件宿主 `zvmm-plugind`，用户态功能以插件包形式放在持久化数据盘
-`/mnt/appdata/plugins/`，新增/更新插件**不需要重新制作或刷写固件**。
+从 v51 起固件内置通用插件宿主 `zvmm-plugind`，插件包位于持久化数据盘
+`/mnt/appdata/plugins/`，新增/更新插件不需要重做或刷写固件。
 
-### 使用
+从 v60 起插件系统支持**声明式插件界面（API 2）**，并内置 4 个插件，接管 3×3 界面中的非核心工具入口：
 
-- 侧边栏「工具」下方点击「插件」，或按 `Host+P` 打开插件管理面板。
-- 面板会显示插件名称、版本、状态、描述和声明按钮；点击按钮执行对应动作，输出显示在
-  面板底部，同时记录到 `/mnt/appdata/logs/plugins/<id>.log`。
-- 放入/删除插件目录后无需重启：插件面板会定时自动刷新，也可点击「重新加载」或执行
-  `zvmmctl ... plugins reload`。
-- 可单独启用/禁用插件（禁用标记存放在 `/mnt/appdata/plugins/.disabled/`，不会删除插件）。
-- 自带示例插件位于 `/usr/share/zvmm/plugin-examples/system-info/`，可直接复制：
-  `cp -a /usr/share/zvmm/plugin-examples/system-info /mnt/appdata/plugins/`
+| 插件 | 说明 |
+|---|---|
+| `system-info` | 系统总览：版本/槽位、主机信息、负载、内存与数据盘进度、VM 状态 |
+| `network` | 网络中心：管理全部主机网卡、虚拟网络（br0/DHCP/NAT）、虚拟机网络、Wi-Fi 与诊断 |
+| `files` | 文件管理：浏览、新建、重命名、复制、剪切/移动、粘贴、删除（二次确认）、文本预览 |
+| `terminal` | 极简交互终端：Zig PTY + libvterm，仅终端窗口 + 关闭按钮，支持中文显示 |
+
+3×3 侧边栏「网络 / 终端 / 文件」按钮已改为打开对应插件 UI；插件管理面板中点击「打开界面」可打开任意带 `[ui]` 的插件。
 
 ### 插件目录格式
 
 ```text
 /mnt/appdata/plugins/<plugin-id>/
   plugin.toml
-  bin/run.sh          # 可执行入口，chmod +x
+  bin/run             # 可执行入口（静态二进制或脚本）
 ```
 
-`plugin.toml` 示例：
+API 2 + UI 清单示例：
 
 ```toml
 id = "system-info"
 name = "系统信息"
-version = "1.0.0"
-api = 1
-min_host = "v51"
-entry = "bin/run.sh"
+version = "2.0.0"
+api = 2
+min_host = "v60"
+entry = "bin/run"
 category = "工具"
 icon = "info"
 description = "查看主机版本、内存占用和虚拟机运行状态"
 
-[[button]]
-id = "info"
-label = "查看系统信息"
-style = "primary"
-
-[[button]]
-id = "test"
-label = "测试动作"
-style = "normal"
+[ui]
+title = "系统信息"
+width = 680
+height = 560
 ```
 
-- `api` 当前为 1；`min_host` 可限制最低系统版本（如 `v51`）。
-- 每个 `[[button]]` 对应插件面板里的一个动作按钮，最多显示 3 个按钮。
-- 插件动作由宿主以子进程执行，工作目录为插件自身目录，环境变量包含：
-  - `ZVMM_PLUGIN_ID`：插件 ID
-  - `ZVMM_PLUGIN_ACTION`：按钮 ID
-  - `ZVMM_PLUGIN_DIR`：插件绝对路径
-  - `ZVMM_HOST_VERSION`：宿主版本
-- 插件 stdin 会收到一行 JSON 动作请求，stdout/stderr 输出会作为结果文本显示（单次最长 30 秒，
-  输出超过上限截断）。
-- 插件程序可以是静态 Zig/C 二进制，或使用 `/bin/busybox sh` 的脚本。
+- `api = 1` 的旧动作插件继续兼容（按钮 + 文本输出）。
+- `api = 2` 且声明 `[ui]` 的插件会显示「打开界面」按钮。
+- 插件 UI 通过 stdin/stdout 的 NDJSON 协议与 UI 通信：
+  - 插件 → 宿主：`{"type":"render","title":"...","root":{...}}`、`toast`、`error`、`close`
+  - 宿主 → 插件：`{"type":"init",...}`、`{"type":"event","target":"id","event":"click|change","value":...}`
+- 宿主提供的基本控件：`column`、`row`、`card`、`scroll`、`separator`、`spacer`、`text`、`kv`、`progress`、`list`、`textarea`、`alert`、`button`、`input`、`checkbox`、`terminal`。
+- `terminal` 控件协议：插件提交 `id`、`cols`、`rows`、`cursor_x`、`cursor_y`、`cursor_visible`、`lines`（每行文本）和可选 `runs`（前景/背景色、加粗、下划线、反显）；宿主把按键事件以 `{"type":"event","target":"<id>","event":"key","value":"Enter|Up|Ctrl-C|..."}` 发回插件。
+- 插件进程由 UI 按需启动，关闭窗口或按 `Esc` 后结束；stderr 记录到 `/mnt/appdata/logs/plugins/<id>.log`。
+- 插件运行在宿主机用户态；请只安装可信插件。
 
-### 命令行
+### 插件 UI SDK
+
+SDK 位于 rootfs：
+
+```text
+/usr/share/zvmm/sdk/zvmm_ui.h
+/usr/share/zvmm/sdk/zvmm_ui.c
+```
+
+插件可以链接 SDK 构建界面，也可以直接输出 NDJSON。SDK 提供：
+
+- `zui_new` / `zui_render` / `zui_wait_event`
+- 容器：`zui_begin_column`、`zui_begin_row`、`zui_begin_card`、`zui_begin_scroll`、`zui_end`
+- 控件：`zui_text`、`zui_button`、`zui_input`、`zui_checkbox`、`zui_progress`、`zui_kv`、`zui_list_begin/item/end`、`zui_textarea`、`zui_alert`、`zui_separator`、`zui_spacer`
+- 事件：`zui_wait_event`、`zui_is_event`
+
+编译示例（静态 musl）：
+
+```sh
+zig cc -target x86_64-linux-musl -static -Os -s -I /usr/share/zvmm/sdk \
+    plugin.c /usr/share/zvmm/sdk/zvmm_ui.c -o bin/run
+```
+
+`/usr/share/zvmm/plugin-examples/` 下带有 4 个插件的完整源码与已编译入口，可直接复制到数据盘使用。终端插件的 libvterm 源码位于仓库 `third_party/libvterm/`（MIT 许可），构建时静态链接进插件。
+
+### 使用与命令行
+
+- 侧边栏「工具 → 插件」或 `Host+P` 打开插件管理面板。
+- 面板显示插件名称、版本、状态、描述、声明按钮和「打开界面」按钮。
+- 可启用/禁用插件（禁用标记位于 `/mnt/appdata/plugins/.disabled/`）。
 
 ```sh
 /usr/bin/zvmmctl --run-dir /run/zvmm plugins list
@@ -362,13 +392,11 @@ style = "normal"
 /usr/bin/zvmmctl --run-dir /run/zvmm plugins logs system-info
 ```
 
-### 边界与安全
+### 边界
 
-- 插件运行在宿主机用户态，可执行本机程序/调用 `zvmmctl`；请只安装可信插件。
-- 插件目录由 root 管理；不要从不可信网络来源直接放入可执行插件。
-- 当前阶段（v1）支持**按需动作插件**；常驻后台服务、系统事件订阅、插件自定义画布/权限沙箱
-  属于后续阶段。
-- 内核模块、QEMU 设备模拟/二进制补丁、GPU/DRM 与启动链修改仍然需要固件更新，不属于插件范围。
+- 插件 UI 是声明式受控界面：插件不能直接访问 GPU/DRM 或宿主绘图内存。
+- `files` 操作范围限制在 `/mnt/appdata`，删除/覆盖需要二次确认；不支持任意路径写入。
+- 内核模块、QEMU 设备模拟/二进制补丁、GPU/DRM 与启动链修改仍需要固件更新，不属于插件范围。
 
 ## 启动日志与启动失败保留
 
@@ -392,9 +420,18 @@ zvmm.boot_keepalive=1
 - initramfs 已包含 `ahci`/`libahci`、`usb-storage`、`uas`、`nvme`、`nls_iso8859-1`、`nls_utf8` 等模块，支持从 USB 或 SATA/AHCI 磁盘启动并挂载 vfat 日志分区；
 - 启动失败时会打印 `APPLIANCE BOOT FAILED` 及具体原因；如果没有 `zvmm.boot_keepalive=1`，保持原有自动关机行为。
 
+## 稳定性与内存保护
+
+- 3×3 网格模式接收并合成所有虚拟机画面；进入某个 VM 全屏后只接收并渲染当前聚焦 VM 的画面，其它 VM 的显示更新在显示监听层直接丢弃，同时不再渲染 3×3 网格和侧边栏（实测全屏绘制调用从约 75 次/帧降到 2 次/帧），返回网格后自动恢复。
+
+- UI 的 QEMU D-Bus 显示监听在独立线程中接收 `Scanout` / `Update` / DMABUF 消息，并合并为有界最新帧邮箱；UI 主循环短暂卡顿时只保留最新画面，不再让 8MB/帧的 2D 更新在 GLib 队列中无限堆积。
+- 配置文件读写带超时（读取 1.5s、写入 2s）；持久化数据盘繁忙时 UI 不会永久阻塞，会提示写入超时。
+- UI 进程内置内存看门狗：RSS 超过 **320MB** 自动退出并由 init 重新拉起，VMM 与虚拟机保持运行；正常双 VM 场景 RSS 约 100–150MB。
+- 启动镜像的数据分区使用带 journal 的 ext4；目标机若由旧版 busybox 创建为 ext2 无 journal 布局，建议后续备份数据后重新格式化为 ext4。
+
 ## 调试端口 1234
 
-默认启用 `zvmm-debugd` 监听 `0.0.0.0:1234`，可用右上角 Debug 按钮关闭/开启。
+默认**启用** `zvmm-debugd`（端口 1234 监听）；可点击右上角 Debug 按钮停止/重新启动。
 接口无认证、无 TLS，**仅限隔离测试网络使用**：
 
 ```sh
@@ -411,7 +448,7 @@ curl http://<主机IP>:1234/file/out/uki-ui.log
 curl -X POST --data-binary 'cat /out/uki-slot.txt' 'http://<主机IP>:1234/exec?timeout=5'
 ```
 
-关闭 Debug 按钮后远程 1234 不可用，可通过重启系统或物理操作重新开启。
+关闭 Debug 按钮后远程 1234 不可用；重启系统后默认恢复开启，也可在界面再次点击 Debug 按钮开启。
 
 ## 系统更新与恢复
 

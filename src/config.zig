@@ -3,7 +3,7 @@
 // array of strings, memory sizes like "512M"; comments start with '#'.
 const std = @import("std");
 
-pub const VideoMode = enum { vga, virtio_2d, virtio_gl };
+pub const VideoMode = enum { vga, virtio_2d, virtio_gl, virtio_gl_pci };
 pub const NetworkMode = enum { none, user, tap };
 pub const NicMode = enum { virtio, e1000 };
 pub const Role = enum { vm, admin };
@@ -190,11 +190,13 @@ fn parseVideo(s_in: []const u8) ParseError!VideoMode {
         if (std.mem.eql(u8, v, "vga")) return .vga;
         if (std.mem.eql(u8, v, "virtio-2d")) return .virtio_2d;
         if (std.mem.eql(u8, v, "virtio-gl")) return .virtio_gl;
+        if (std.mem.eql(u8, v, "virtio-gl-pci")) return .virtio_gl_pci;
         return error.InvalidValue;
     }
     if (std.mem.eql(u8, s, "vga")) return .vga;
     if (std.mem.eql(u8, s, "virtio-2d")) return .virtio_2d;
     if (std.mem.eql(u8, s, "virtio-gl")) return .virtio_gl;
+    if (std.mem.eql(u8, s, "virtio-gl-pci")) return .virtio_gl_pci;
     return error.InvalidValue;
 }
 
@@ -359,6 +361,8 @@ pub fn parse(ally: std.mem.Allocator, text: []const u8) ParseError!Config {
     for (vm_buf[0..vm_count], 0..) |vm, i| {
         if (vm.name.len == 0) return error.MissingName;
         if (!validName(vm.name)) return error.InvalidValue;
+        if (vm.memory_bytes < 32 * 1024 * 1024 or vm.memory_bytes > 1024 * 1024 * 1024 * 1024) return error.InvalidValue;
+        if (vm.vcpus == 0 or vm.vcpus > 64) return error.InvalidValue;
         for (vm_buf[0..i]) |prev| {
             if (std.mem.eql(u8, prev.name, vm.name)) return error.DuplicateName;
         }

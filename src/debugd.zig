@@ -24,6 +24,7 @@ extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
 extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) c_int;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+extern "c" fn setpgid(pid: c_int, pgid: c_int) c_int;
 extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn signal(signum: c_int, handler: usize) usize;
 extern "c" fn _exit(code: c_int) noreturn;
@@ -40,6 +41,7 @@ extern "c" fn open(path: [*:0]const u8, flags: c_int) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
 extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
 const SEEK_SET: c_int = 0;
 const SEEK_END: c_int = 2;
@@ -115,6 +117,7 @@ fn percentDecode(ally: std.mem.Allocator, s: []const u8) ?[]u8 {
             out[o] = s[i];
             i += 1;
         }
+        if (out[o] == 0 or out[o] == '\r' or out[o] == '\n') return null;
         o += 1;
     }
     return out[0..o];
@@ -221,6 +224,7 @@ fn runExec(ally: std.mem.Allocator, cmd: []const u8, timeout_ms: i32) Buf {
         return out;
     }
     if (pid == 0) {
+        _ = setpgid(0, 0);
         _ = close(fds[0]);
         _ = dup2(fds[1], 1);
         _ = dup2(fds[1], 2);
@@ -238,6 +242,8 @@ fn runExec(ally: std.mem.Allocator, cmd: []const u8, timeout_ms: i32) Buf {
             "TERM=linux",
             null,
         };
+        var cfd: c_int = 3;
+        while (cfd < 1024) : (cfd += 1) _ = close(cfd);
         _ = execve("/bin/busybox", @ptrCast(&argv), @ptrCast(&envp));
         _exit(127);
     }
@@ -250,6 +256,7 @@ fn runExec(ally: std.mem.Allocator, cmd: []const u8, timeout_ms: i32) Buf {
         const remain = deadline - nowMs();
         if (remain <= 0) {
             timed_out = true;
+            _ = kill(-pid, SIGKILL);
             _ = kill(pid, SIGKILL);
             break;
         }
@@ -264,6 +271,7 @@ fn runExec(ally: std.mem.Allocator, cmd: []const u8, timeout_ms: i32) Buf {
             const room = if (out.len < MAX_OUTPUT) MAX_OUTPUT - out.len else 0;
             if (room > 0) _ = out.append(chunk[0..room]);
             truncated = true;
+            _ = kill(-pid, SIGKILL);
             _ = kill(pid, SIGKILL);
             break;
         }
@@ -272,6 +280,8 @@ fn runExec(ally: std.mem.Allocator, cmd: []const u8, timeout_ms: i32) Buf {
     _ = close(fds[0]);
     var status: c_int = 0;
     _ = waitpid(pid, &status, 0);
+    // Clean up any background children still in the command process group.
+    _ = kill(-pid, SIGKILL);
     var exit_code: i32 = -1;
     if ((status & 0x7f) == 0) {
         exit_code = (status >> 8) & 0xff;
@@ -482,6 +492,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var one: c_int = 1;
     _ = setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    _ = fcntl(sfd, 2, @as(c_int, 1)); // F_SETFD / FD_CLOEXEC
     var addr = SockaddrIn{
         .family = AF_INET,
         .port = @byteSwap(port),

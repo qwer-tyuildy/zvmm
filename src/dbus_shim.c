@@ -55,6 +55,39 @@ struct ZDisplay {
     int dma_valid;
     int dma_logged;
     int dma_gpu; /* buffer imported by the renderer; no CPU copy */
+
+    /* Display callbacks are coalesced into a bounded mailbox owned by the
+     * listener thread and drained by the UI thread via zdisplay_poll().  This
+     * keeps a slow/blocked UI from letting QEMU Scanout/Update messages pile
+     * up in the GLib main context (the old 8MB-per-frame unbounded queue). */
+    pthread_mutex_t mb_mu;
+    int mb_stop;
+    GMainContext *disp_ctx;
+    pthread_t disp_thread;
+    int disp_started;
+    uint8_t *mb_frame;
+    size_t mb_frame_cap;
+    uint32_t mb_w, mb_h, mb_stride, mb_fmt;
+    int mb_have_frame;
+    int mb_scanout_new;
+    int mb_dirty;
+    int mb_dx0, mb_dy0, mb_dx1, mb_dy1;
+    int mb_disable;
+    int mb_mouse_pending;
+    int mb_mouse_x, mb_mouse_y, mb_mouse_on;
+    uint8_t *mb_cursor;
+    size_t mb_cursor_len;
+    int mb_cursor_pending;
+    int mb_cw, mb_ch, mb_cx, mb_cy;
+    int mb_dma_fd;
+    uint32_t mb_dma_w, mb_dma_h, mb_dma_stride, mb_dma_fourcc;
+    uint64_t mb_dma_modifier;
+    int mb_dma_y0_top;
+    int mb_dma_new;
+    int mb_dma_upd;
+    int mb_du_x, mb_du_y, mb_du_w, mb_du_h;
+    int mb_accept; /* 0 while VM is background in fullscreen mode: discard */
+    int mb_cursor_accept; /* VM pointer/cursor events only in focused fullscreen */
 };
 
 static void zdisplay_dma_cleanup(ZDisplay *d)
@@ -134,6 +167,27 @@ static void zdisplay_dma_copy_rect(const ZDisplay *d, uint8_t *dst, uint32_t dst
     }
 }
 
+static gpointer display_dispatch_thread(gpointer p)
+{
+    ZDisplay *d = p;
+    for (;;) {
+        pthread_mutex_lock(&d->mb_mu);
+        int stop = d->mb_stop;
+        pthread_mutex_unlock(&d->mb_mu);
+        if (stop) break;
+        if (!g_main_context_iteration(d->disp_ctx, TRUE)) {
+            /* no source dispatched; loop re-checks stop */
+        }
+    }
+    return NULL;
+}
+
+static gboolean display_dispatch_wake(gpointer p)
+{
+    (void)p;
+    return G_SOURCE_REMOVE;
+}
+
 static const char listener_xml[] =
     "<node>"
     "<interface name='org.qemu.Display1.Listener'>"
@@ -180,6 +234,13 @@ static GVariant *on_get_property(GDBusConnection *conn, const gchar *sender,
     return NULL;
 }
 
+static inline unsigned int zdisplay_fmt_bpp(uint32_t fmt)
+{
+    unsigned int bits = (fmt >> 24) & 0xFF;
+    if (bits == 0) return 4;
+    return bits / 8;
+}
+
 static void on_method_call(GDBusConnection *conn, const gchar *sender,
                            const gchar *path, const gchar *iface,
                            const gchar *method, GVariant *params,
@@ -193,8 +254,21 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
         g_variant_get(params, "(uuuu@ay)", &w, &h, &stride, &fmt, &data);
         gsize len = 0;
         const guchar *ptr = g_variant_get_fixed_array(data, &len, 1);
-        if (d->cb.scanout) {
-            d->cb.scanout(d->cb.userdata, w, h, stride, fmt, ptr, len);
+        if (w > 0 && h > 0 && stride >= w * 4) {
+            size_t need = (size_t)stride * (size_t)h;
+            pthread_mutex_lock(&d->mb_mu);
+            if (d->mb_accept && need > d->mb_frame_cap) {
+                uint8_t *nb = realloc(d->mb_frame, need);
+                if (nb) { d->mb_frame = nb; d->mb_frame_cap = need; }
+            }
+            if (d->mb_accept && d->mb_frame && d->mb_frame_cap >= need && len >= (gsize)need) {
+                memcpy(d->mb_frame, ptr, need);
+                d->mb_w = w; d->mb_h = h; d->mb_stride = stride; d->mb_fmt = fmt;
+                d->mb_have_frame = 1;
+                d->mb_scanout_new = 1;
+                d->mb_dirty = 0;
+            }
+            pthread_mutex_unlock(&d->mb_mu);
         }
         g_variant_unref(data);
         g_dbus_method_invocation_return_value(inv, NULL);
@@ -208,8 +282,37 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
         g_variant_get(params, "(iiiiuu@ay)", &x, &y, &w, &h, &stride, &fmt, &data);
         gsize len = 0;
         const guchar *ptr = g_variant_get_fixed_array(data, &len, 1);
-        if (d->cb.update) {
-            d->cb.update(d->cb.userdata, x, y, w, h, stride, fmt, ptr, len);
+        if (w > 0 && h > 0 && ptr && len > 0) {
+            unsigned int bpp = zdisplay_fmt_bpp(fmt);
+            pthread_mutex_lock(&d->mb_mu);
+            if (d->mb_accept && d->mb_have_frame && d->mb_frame && bpp > 0) {
+                int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 > (int)d->mb_w) x1 = (int)d->mb_w;
+                if (y1 > (int)d->mb_h) y1 = (int)d->mb_h;
+                if (x0 < x1 && y0 < y1) {
+                    size_t cw = (size_t)(x1 - x0), ch = (size_t)(y1 - y0);
+                    size_t src_x0 = (size_t)(x0 - x), src_y0 = (size_t)(y0 - y);
+                    for (size_t row = 0; row < ch; row++) {
+                        size_t src_off = (src_y0 + row) * (size_t)stride + src_x0 * bpp;
+                        if (src_off + cw * bpp > len) break;
+                        size_t dst_off = ((size_t)y0 + row) * (size_t)d->mb_stride + (size_t)x0 * bpp;
+                        if (dst_off + cw * bpp > d->mb_frame_cap) break;
+                        memcpy(d->mb_frame + dst_off, ptr + src_off, cw * bpp);
+                    }
+                    if (d->mb_dirty) {
+                        if (x0 < d->mb_dx0) d->mb_dx0 = x0;
+                        if (y0 < d->mb_dy0) d->mb_dy0 = y0;
+                        if (x1 > d->mb_dx1) d->mb_dx1 = x1;
+                        if (y1 > d->mb_dy1) d->mb_dy1 = y1;
+                    } else {
+                        d->mb_dx0 = x0; d->mb_dy0 = y0; d->mb_dx1 = x1; d->mb_dy1 = y1;
+                        d->mb_dirty = 1;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&d->mb_mu);
         }
         g_variant_unref(data);
         g_dbus_method_invocation_return_value(inv, NULL);
@@ -235,45 +338,18 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
                     dw, dh, stride, fourcc, (unsigned long long)modifier, y0_top ? 1 : 0);
             d->dma_logged = 1;
         }
-        if (d->cb.dmabuf && d->cb.dmabuf(d->cb.userdata, fd, dw, dh, stride, fourcc, modifier, y0_top ? 1 : 0)) {
-            /* zero-copy: the renderer owns the buffer now */
-            zdisplay_dma_cleanup(d);
-            d->dma_gpu = 1;
-            g_dbus_method_invocation_return_value(inv, NULL);
-            return;
-        }
-        zdisplay_dma_cleanup(d);
-        d->dma_gpu = 0;
-        size_t maplen = (size_t)stride * dh;
-        void *map = mmap(NULL, maplen, PROT_READ, MAP_SHARED, fd, 0);
-        if (map == MAP_FAILED) {
-            fprintf(stderr, "zvmm: dmabuf mmap failed: %s\n", strerror(errno));
+        pthread_mutex_lock(&d->mb_mu);
+        if (!d->mb_accept) {
             close(fd);
-            g_dbus_method_invocation_return_value(inv, NULL);
-            return;
+        } else {
+            if (d->mb_dma_fd >= 0) close(d->mb_dma_fd);
+            d->mb_dma_fd = fd;
+            d->mb_dma_w = dw; d->mb_dma_h = dh; d->mb_dma_stride = stride;
+            d->mb_dma_fourcc = fourcc; d->mb_dma_modifier = modifier;
+            d->mb_dma_y0_top = y0_top ? 1 : 0;
+            d->mb_dma_new = 1;
         }
-        d->dma_fd = fd;
-        d->dma_map = map;
-        d->dma_map_len = maplen;
-        d->dma_w = dw;
-        d->dma_h = dh;
-        d->dma_stride = stride;
-        d->dma_fourcc = fourcc;
-        d->dma_modifier = modifier;
-        d->dma_y0_top = y0_top ? 1 : 0;
-        size_t need = (size_t)dw * dh * 4;
-        if (need > d->dma_copy_cap) {
-            free(d->dma_copy);
-            d->dma_copy = malloc(need);
-            d->dma_copy_cap = d->dma_copy ? need : 0;
-        }
-        if (d->dma_copy) {
-            zdisplay_dma_copy_rect(d, d->dma_copy, dw * 4, 0, 0, dw, dh);
-            d->dma_valid = 1;
-            if (d->cb.scanout) {
-                d->cb.scanout(d->cb.userdata, dw, dh, dw * 4, 0x20020888u, d->dma_copy, need);
-            }
-        }
+        pthread_mutex_unlock(&d->mb_mu);
         g_dbus_method_invocation_return_value(inv, NULL);
         return;
     }
@@ -281,39 +357,37 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
     if (g_strcmp0(method, "UpdateDMABUF") == 0) {
         gint32 ux = 0, uy = 0, uw = 0, uh = 0;
         g_variant_get(params, "(iiii)", &ux, &uy, &uw, &uh);
-        if (d->dma_gpu) {
-            /* the GPU samples the buffer directly; just request a redraw */
-            if (d->cb.dmabuf_update && ux >= 0 && uy >= 0 && uw > 0 && uh > 0) {
-                d->cb.dmabuf_update(d->cb.userdata, ux, uy, uw, uh);
+        if (ux >= 0 && uy >= 0 && uw > 0 && uh > 0) {
+            pthread_mutex_lock(&d->mb_mu);
+            if (!d->mb_accept) {
+                /* drop background VM update */
+            } else if (d->mb_dma_upd) {
+                if (ux < d->mb_du_x) d->mb_du_x = ux;
+                if (uy < d->mb_du_y) d->mb_du_y = uy;
+                if (ux + uw > d->mb_du_x + d->mb_du_w) d->mb_du_w = ux + uw - d->mb_du_x;
+                if (uy + uh > d->mb_du_y + d->mb_du_h) d->mb_du_h = uy + uh - d->mb_du_y;
+            } else {
+                d->mb_du_x = ux; d->mb_du_y = uy; d->mb_du_w = uw; d->mb_du_h = uh;
+                d->mb_dma_upd = 1;
             }
-            g_dbus_method_invocation_return_value(inv, NULL);
-            return;
-        }
-        if (d->dma_valid && d->dma_map && d->dma_copy && ux >= 0 && uy >= 0 && uw > 0 && uh > 0 &&
-            (uint32_t)(ux + uw) <= d->dma_w && (uint32_t)(uy + uh) <= d->dma_h) {
-            size_t need = (size_t)uw * (size_t)uh * 4;
-            if (need > d->dma_update_cap) {
-                free(d->dma_update);
-                d->dma_update = malloc(need);
-                d->dma_update_cap = d->dma_update ? need : 0;
-            }
-            if (d->dma_update) {
-                zdisplay_dma_copy_rect(d, d->dma_update, (uint32_t)uw * 4, ux, uy, (uint32_t)uw, (uint32_t)uh);
-                if (d->cb.update) {
-                    d->cb.update(d->cb.userdata, ux, uy, uw, uh, (uint32_t)uw * 4, 0x20020888u, d->dma_update, need);
-                }
-            }
+            pthread_mutex_unlock(&d->mb_mu);
         }
         g_dbus_method_invocation_return_value(inv, NULL);
         return;
     }
 
     if (g_strcmp0(method, "Disable") == 0) {
-        zdisplay_dma_cleanup(d);
-        d->dma_gpu = 0;
-        if (d->cb.disable) {
-            d->cb.disable(d->cb.userdata);
+        pthread_mutex_lock(&d->mb_mu);
+        if (d->mb_accept) {
+            if (d->mb_dma_fd >= 0) { close(d->mb_dma_fd); d->mb_dma_fd = -1; }
+            d->mb_dma_new = 0;
+            d->mb_dma_upd = 0;
+            d->mb_have_frame = 0;
+            d->mb_scanout_new = 0;
+            d->mb_dirty = 0;
+            d->mb_disable = 1;
         }
+        pthread_mutex_unlock(&d->mb_mu);
         g_dbus_method_invocation_return_value(inv, NULL);
         return;
     }
@@ -321,9 +395,12 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
     if (g_strcmp0(method, "MouseSet") == 0) {
         gint32 x = 0, y = 0, on = 0;
         g_variant_get(params, "(iii)", &x, &y, &on);
-        if (d->cb.mouse_set) {
-            d->cb.mouse_set(d->cb.userdata, x, y, on);
+        pthread_mutex_lock(&d->mb_mu);
+        if (d->mb_accept && d->mb_cursor_accept) {
+            d->mb_mouse_x = x; d->mb_mouse_y = y; d->mb_mouse_on = on;
+            d->mb_mouse_pending = 1;
         }
+        pthread_mutex_unlock(&d->mb_mu);
         g_dbus_method_invocation_return_value(inv, NULL);
         return;
     }
@@ -334,8 +411,20 @@ static void on_method_call(GDBusConnection *conn, const gchar *sender,
         g_variant_get(params, "(iiii@ay)", &w, &h, &hx, &hy, &data);
         gsize len = 0;
         const guchar *ptr = g_variant_get_fixed_array(data, &len, 1);
-        if (d->cb.cursor_define) {
-            d->cb.cursor_define(d->cb.userdata, w, h, hx, hy, ptr, len);
+        if (ptr && len > 0 && len < 4 * 1024 * 1024) {
+            pthread_mutex_lock(&d->mb_mu);
+            if (d->mb_accept && d->mb_cursor_accept) {
+                uint8_t *copy = malloc(len);
+                if (copy) {
+                    memcpy(copy, ptr, len);
+                    free(d->mb_cursor);
+                    d->mb_cursor = copy;
+                    d->mb_cursor_len = len;
+                    d->mb_cw = w; d->mb_ch = h; d->mb_cx = hx; d->mb_cy = hy;
+                    d->mb_cursor_pending = 1;
+                }
+            }
+            pthread_mutex_unlock(&d->mb_mu);
         }
         g_variant_unref(data);
         g_dbus_method_invocation_return_value(inv, NULL);
@@ -415,6 +504,8 @@ static gpointer listener_thread(gpointer p)
     GSocketConnection *sc = NULL;
     GDBusConnection *conn = NULL;
     GDBusNodeInfo *node = NULL;
+    GMainContext *ctx = NULL;
+    int pushed = 0;
     int abandon = 0;
 
     sock = g_socket_new_from_fd(a->fd, &err);
@@ -428,6 +519,12 @@ static gpointer listener_thread(gpointer p)
         snprintf(a->err, sizeof(a->err), "socket connection factory failed");
         goto out;
     }
+    /* Dispatch display-listener messages on a private context in a dedicated
+     * thread, never in the UI main loop.  A blocked UI can therefore no longer
+     * stop QEMU Update/Scanout messages from being consumed. */
+    ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+    pushed = 1;
     conn = g_dbus_connection_new_sync(
         G_IO_STREAM(sc), NULL,
         G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
@@ -459,11 +556,26 @@ static gpointer listener_thread(gpointer p)
         goto out;
     }
     g_dbus_connection_start_message_processing(conn);
+    g_main_context_pop_thread_default(ctx);
+    pushed = 0;
+    a->d->disp_ctx = ctx; /* transfer ownership */
+    ctx = NULL;
+    if (pthread_create(&a->d->disp_thread, NULL, display_dispatch_thread, a->d) != 0) {
+        snprintf(a->err, sizeof(a->err), "display dispatch thread failed");
+        goto out;
+    }
+    a->d->disp_started = 1;
     a->d->lst = conn;
     conn = NULL; /* ownership moved to the display */
     a->ok = 1;
 
 out:
+    if (pushed && ctx) {
+        g_main_context_pop_thread_default(ctx);
+    }
+    if (ctx) {
+        g_main_context_unref(ctx);
+    }
     if (node) {
         g_dbus_node_info_unref(node);
     }
@@ -504,6 +616,10 @@ ZDisplay *zdisplay_connect(const char *bus_address, const char *bus_name,
     }
     d = g_new0(ZDisplay, 1);
     d->dma_fd = -1;
+    d->mb_dma_fd = -1;
+    d->mb_accept = 1;
+    d->mb_cursor_accept = 0;
+    pthread_mutex_init(&d->mb_mu, NULL);
     d->cb = *callbacks;
     d->bus_name = g_strdup(bus_name);
     d->console_path = g_strdup(console_path);
@@ -584,20 +700,189 @@ ZDisplay *zdisplay_connect(const char *bus_address, const char *bus_name,
     return d;
 }
 
+void zdisplay_set_cursor_accept(ZDisplay *d, int accept)
+{
+    if (!d) return;
+    pthread_mutex_lock(&d->mb_mu);
+    if (!accept) {
+        d->mb_mouse_pending = 0;
+        d->mb_cursor_pending = 0;
+        free(d->mb_cursor);
+        d->mb_cursor = NULL;
+        d->mb_cursor_len = 0;
+    }
+    d->mb_cursor_accept = accept ? 1 : 0;
+    pthread_mutex_unlock(&d->mb_mu);
+}
+
+void zdisplay_set_accept(ZDisplay *d, int accept)
+{
+    if (!d) return;
+    pthread_mutex_lock(&d->mb_mu);
+    if (!accept) {
+        zdisplay_dma_cleanup(d);
+        d->dma_gpu = 0;
+        if (d->mb_dma_fd >= 0) { close(d->mb_dma_fd); d->mb_dma_fd = -1; }
+        d->mb_dma_new = 0;
+        d->mb_dma_upd = 0;
+        d->mb_disable = 0;
+        d->mb_have_frame = 0;
+        d->mb_scanout_new = 0;
+        d->mb_dirty = 0;
+        d->mb_mouse_pending = 0;
+        d->mb_cursor_pending = 0;
+        free(d->mb_cursor);
+        d->mb_cursor = NULL;
+        d->mb_cursor_len = 0;
+        free(d->mb_frame);
+        d->mb_frame = NULL;
+        d->mb_frame_cap = 0;
+    }
+    d->mb_accept = accept ? 1 : 0;
+    pthread_mutex_unlock(&d->mb_mu);
+}
+
+void zdisplay_poll(ZDisplay *d)
+{
+    if (!d) return;
+    pthread_mutex_lock(&d->mb_mu);
+    if (!d->mb_accept) {
+        pthread_mutex_unlock(&d->mb_mu);
+        return;
+    }
+
+    if (d->mb_disable) {
+        d->mb_disable = 0;
+        zdisplay_dma_cleanup(d);
+        d->dma_gpu = 0;
+        if (d->cb.disable) d->cb.disable(d->cb.userdata);
+    }
+
+    if (d->mb_dma_new) {
+        int fd = d->mb_dma_fd;
+        uint32_t dw = d->mb_dma_w, dh = d->mb_dma_h, stride = d->mb_dma_stride, fourcc = d->mb_dma_fourcc;
+        uint64_t modifier = d->mb_dma_modifier;
+        int y0_top = d->mb_dma_y0_top;
+        d->mb_dma_fd = -1;
+        d->mb_dma_new = 0;
+        zdisplay_dma_cleanup(d);
+        d->dma_gpu = 0;
+        if (fd >= 0) {
+            int adopted = 0;
+            if (d->cb.dmabuf) {
+                adopted = d->cb.dmabuf(d->cb.userdata, fd, dw, dh, stride, fourcc, modifier, y0_top);
+            }
+            if (adopted) {
+                d->dma_gpu = 1;
+            } else {
+                size_t maplen = (size_t)stride * dh;
+                void *map = mmap(NULL, maplen, PROT_READ, MAP_SHARED, fd, 0);
+                if (map != MAP_FAILED) {
+                    d->dma_fd = fd;
+                    d->dma_map = map;
+                    d->dma_map_len = maplen;
+                    d->dma_w = dw; d->dma_h = dh; d->dma_stride = stride;
+                    d->dma_fourcc = fourcc; d->dma_modifier = modifier; d->dma_y0_top = y0_top;
+                    size_t need = (size_t)dw * dh * 4;
+                    if (need > d->dma_copy_cap) {
+                        free(d->dma_copy);
+                        d->dma_copy = malloc(need);
+                        d->dma_copy_cap = d->dma_copy ? need : 0;
+                    }
+                    if (d->dma_copy) {
+                        zdisplay_dma_copy_rect(d, d->dma_copy, dw * 4, 0, 0, dw, dh);
+                        d->dma_valid = 1;
+                        if (d->cb.scanout) {
+                            d->cb.scanout(d->cb.userdata, dw, dh, dw * 4, 0x20020888u, d->dma_copy, need);
+                        }
+                    }
+                } else {
+                    close(fd);
+                }
+            }
+        }
+    }
+
+    if (d->mb_dma_upd) {
+        int ux = d->mb_du_x, uy = d->mb_du_y, uw = d->mb_du_w, uh = d->mb_du_h;
+        d->mb_dma_upd = 0;
+        if (ux >= 0 && uy >= 0 && uw > 0 && uh > 0) {
+            if (d->dma_gpu) {
+                if (d->cb.dmabuf_update) d->cb.dmabuf_update(d->cb.userdata, ux, uy, uw, uh);
+            } else if (d->dma_valid && d->dma_map && d->dma_copy &&
+                       (uint32_t)(ux + uw) <= d->dma_w && (uint32_t)(uy + uh) <= d->dma_h) {
+                size_t need = (size_t)uw * (size_t)uh * 4;
+                if (need > d->dma_update_cap) {
+                    free(d->dma_update);
+                    d->dma_update = malloc(need);
+                    d->dma_update_cap = d->dma_update ? need : 0;
+                }
+                if (d->dma_update) {
+                    zdisplay_dma_copy_rect(d, d->dma_update, (uint32_t)uw * 4, ux, uy, (uint32_t)uw, (uint32_t)uh);
+                    if (d->cb.update) {
+                        d->cb.update(d->cb.userdata, ux, uy, uw, uh, (uint32_t)uw * 4, 0x20020888u, d->dma_update, need);
+                    }
+                }
+            }
+        }
+    }
+
+    if (d->mb_scanout_new && d->mb_have_frame && d->mb_frame) {
+        d->mb_scanout_new = 0;
+        d->mb_dirty = 0;
+        if (d->cb.scanout) {
+            size_t len = (size_t)d->mb_stride * d->mb_h;
+            d->cb.scanout(d->cb.userdata, d->mb_w, d->mb_h, d->mb_stride, d->mb_fmt, d->mb_frame, len);
+        }
+    } else if (d->mb_dirty && d->mb_have_frame && d->mb_frame) {
+        int x0 = d->mb_dx0, y0 = d->mb_dy0, x1 = d->mb_dx1, y1 = d->mb_dy1;
+        d->mb_dirty = 0;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int)d->mb_w) x1 = (int)d->mb_w;
+        if (y1 > (int)d->mb_h) y1 = (int)d->mb_h;
+        if (x0 < x1 && y0 < y1) {
+            unsigned int bpp = zdisplay_fmt_bpp(d->mb_fmt);
+            size_t cw = (size_t)(x1 - x0), ch = (size_t)(y1 - y0);
+            size_t off = (size_t)y0 * d->mb_stride + (size_t)x0 * bpp;
+            size_t len = (ch - 1) * (size_t)d->mb_stride + cw * bpp;
+            if (off + len <= d->mb_frame_cap) {
+                if (d->cb.update) {
+                    d->cb.update(d->cb.userdata, x0, y0, (int)cw, (int)ch,
+                                 d->mb_stride, d->mb_fmt, d->mb_frame + off, len);
+                }
+            }
+        }
+    }
+
+    if (d->mb_cursor_accept && d->mb_mouse_pending) {
+        d->mb_mouse_pending = 0;
+        if (d->cb.mouse_set) d->cb.mouse_set(d->cb.userdata, d->mb_mouse_x, d->mb_mouse_y, d->mb_mouse_on);
+    }
+
+    if (d->mb_cursor_accept && d->mb_cursor_pending) {
+        d->mb_cursor_pending = 0;
+        if (d->cb.cursor_define && d->mb_cursor) {
+            d->cb.cursor_define(d->cb.userdata, d->mb_cw, d->mb_ch, d->mb_cx, d->mb_cy,
+                                d->mb_cursor, d->mb_cursor_len);
+        }
+        free(d->mb_cursor);
+        d->mb_cursor = NULL;
+        d->mb_cursor_len = 0;
+    }
+
+    pthread_mutex_unlock(&d->mb_mu);
+}
+
 void zdisplay_destroy(ZDisplay *d)
 {
     if (!d) {
         return;
     }
-    zdisplay_dma_cleanup(d);
-    free(d->dma_copy);
-    d->dma_copy = NULL;
-    free(d->dma_update);
-    d->dma_update = NULL;
     if (d->lst) {
         /* Shut the socket down first: close_sync() waits for pending message
-         * dispatch in the main context, and QEMU may be flooding Scanout/Update
-         * calls while we are tearing the display down. */
+         * dispatch in the listener's private context, and QEMU may be flooding
+         * Scanout/Update calls while we are tearing the display down. */
         GIOStream *stream = g_dbus_connection_get_stream(d->lst);
         if (stream && G_IS_SOCKET_CONNECTION(stream)) {
             GSocket *sock = g_socket_connection_get_socket(G_SOCKET_CONNECTION(stream));
@@ -606,8 +891,39 @@ void zdisplay_destroy(ZDisplay *d)
             }
         }
         g_dbus_connection_close_sync(d->lst, NULL, NULL);
-        g_object_unref(d->lst);
     }
+    pthread_mutex_lock(&d->mb_mu);
+    d->mb_stop = 1;
+    pthread_mutex_unlock(&d->mb_mu);
+    if (d->disp_ctx) {
+        g_main_context_invoke(d->disp_ctx, display_dispatch_wake, NULL);
+    }
+    if (d->disp_started) {
+        pthread_join(d->disp_thread, NULL);
+        d->disp_started = 0;
+    }
+    if (d->lst) {
+        g_object_unref(d->lst);
+        d->lst = NULL;
+    }
+    if (d->disp_ctx) {
+        g_main_context_unref(d->disp_ctx);
+        d->disp_ctx = NULL;
+    }
+    zdisplay_dma_cleanup(d);
+    free(d->dma_copy);
+    d->dma_copy = NULL;
+    free(d->dma_update);
+    d->dma_update = NULL;
+    if (d->mb_dma_fd >= 0) {
+        close(d->mb_dma_fd);
+        d->mb_dma_fd = -1;
+    }
+    free(d->mb_frame);
+    d->mb_frame = NULL;
+    free(d->mb_cursor);
+    d->mb_cursor = NULL;
+    pthread_mutex_destroy(&d->mb_mu);
     if (d->ctl) {
         g_object_unref(d->ctl);
     }
@@ -924,6 +1240,44 @@ void zmain_add_fd(int fd, ZInputNotify cb, void *userdata)
                        on_fd_ready, w, g_free);
 }
 
+/* Independent memory watchdog thread: if the UI ever accumulates a huge
+ * display/update backlog (e.g. a stalled main loop while QEMU is delivering
+ * large D-Bus updates), exit this process cleanly instead of letting the
+ * kernel OOM-killer kill UI/QEMU and destabilize the whole appliance.  The
+ * init respawn loop reconnects the UI to the still-running VMs. */
+static void *zvmm_watchdog_thread(void *arg)
+{
+    long limit_mb = (long)(intptr_t)arg;
+    if (limit_mb <= 0) return NULL;
+    for (;;) {
+        sleep(1);
+        FILE *f = fopen("/proc/self/statm", "r");
+        if (!f) continue;
+        unsigned long size_pages = 0, rss_pages = 0;
+        int ok = fscanf(f, "%lu %lu", &size_pages, &rss_pages);
+        fclose(f);
+        if (ok != 2) continue;
+        long page_kb = sysconf(_SC_PAGESIZE) / 1024;
+        if (page_kb <= 0) page_kb = 4;
+        unsigned long rss_mb = rss_pages * (unsigned long)page_kb / 1024;
+        if (rss_mb > (unsigned long)limit_mb) {
+            dprintf(2, "zvmm: memory watchdog: RSS %lu MB > %ld MB, restarting UI\n", rss_mb, limit_mb);
+            fflush(NULL);
+            _exit(1);
+        }
+    }
+    return NULL;
+}
+
+void zvmm_start_watchdog(int max_rss_mb)
+{
+    pthread_t th;
+    if (max_rss_mb <= 0) return;
+    if (pthread_create(&th, NULL, zvmm_watchdog_thread, (void *)(intptr_t)max_rss_mb) == 0) {
+        pthread_detach(th);
+    }
+}
+
 void zmain_run(ZTickFunc tick, void *userdata, int tick_ms)
 {
     TickCtx ctx = { .tick = tick, .ud = userdata };
@@ -991,6 +1345,206 @@ int zvmm_write_file(const char *path, const char *data, size_t len)
     size_t n = fwrite(data, 1, len, f);
     if (fclose(f) != 0 || n != len) { unlink(tmp); return -1; }
     if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+typedef struct {
+    char *path;
+    char *data;
+    size_t len;
+    int is_write;
+    char *out;
+    size_t out_len;
+    int rc;
+    int done;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} TimeoutIoReq;
+
+static void *timeout_io_thread(void *p)
+{
+    TimeoutIoReq *r = (TimeoutIoReq *)p;
+    if (r->is_write) {
+        r->rc = zvmm_write_file(r->path, r->data, r->len);
+    } else {
+        r->out = zvmm_read_file(r->path, &r->out_len);
+        r->rc = r->out ? 0 : -1;
+    }
+    pthread_mutex_lock(&r->mu);
+    r->done = 1;
+    pthread_cond_signal(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return NULL;
+}
+
+static int timeout_io_wait(TimeoutIoReq *r, pthread_t th, int timeout_ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&r->mu);
+    while (!r->done) {
+        if (pthread_cond_timedwait(&r->cv, &r->mu, &ts) != 0) break;
+    }
+    int done = r->done;
+    pthread_mutex_unlock(&r->mu);
+    if (done) {
+        pthread_join(th, NULL);
+        return 0;
+    }
+    pthread_detach(th);
+    return -1; /* worker still blocked; request intentionally leaked */
+}
+
+char *zvmm_read_file_timeout(const char *path, size_t *out_len, int timeout_ms)
+{
+    if (out_len) *out_len = 0;
+    TimeoutIoReq *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->path = strdup(path ? path : "");
+    if (!r->path) { free(r); return NULL; }
+    r->is_write = 0;
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->cv, NULL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, timeout_io_thread, r) != 0) {
+        free(r->path); pthread_mutex_destroy(&r->mu); pthread_cond_destroy(&r->cv); free(r); return NULL;
+    }
+    int timed_out = timeout_io_wait(r, th, timeout_ms);
+    if (timed_out) return NULL;
+    char *out = r->out;
+    size_t len = r->out_len;
+    pthread_mutex_destroy(&r->mu);
+    pthread_cond_destroy(&r->cv);
+    free(r->path);
+    free(r);
+    if (out_len) *out_len = len;
+    return out;
+}
+
+int zvmm_write_file_timeout(const char *path, const char *data, size_t len, int timeout_ms)
+{
+    TimeoutIoReq *r = calloc(1, sizeof(*r));
+    if (!r) return -1;
+    r->path = strdup(path ? path : "");
+    r->data = malloc(len ? len : 1);
+    if (!r->path || !r->data) {
+        free(r->path); free(r->data); free(r); return -1;
+    }
+    if (len) memcpy(r->data, data, len);
+    r->len = len;
+    r->is_write = 1;
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->cv, NULL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, timeout_io_thread, r) != 0) {
+        free(r->path); free(r->data); pthread_mutex_destroy(&r->mu); pthread_cond_destroy(&r->cv); free(r); return -1;
+    }
+    int timed_out = timeout_io_wait(r, th, timeout_ms);
+    if (timed_out) return -2;
+    int rc = r->rc;
+    pthread_mutex_destroy(&r->mu);
+    pthread_cond_destroy(&r->cv);
+    free(r->path);
+    free(r->data);
+    free(r);
+    return rc;
+}
+
+int zvmm_plugin_spawn(const char *dir, const char *entry, const char *id,
+                       const char *log_path, int *in_fd_out, int *out_fd_out, int *pid_out)
+{
+    if (!dir || !entry || !id || !in_fd_out || !out_fd_out || !pid_out) return -1;
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0) return -1;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        int logfd = open(log_path ? log_path : "/dev/null", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (logfd >= 0) { dup2(logfd, STDERR_FILENO); if (logfd > 2) close(logfd); }
+        else { dup2(out_pipe[1], STDERR_FILENO); }
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        for (int cfd = 3; cfd < 1024; cfd++) close(cfd);
+        if (chdir(dir) != 0) _exit(126);
+        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+        setenv("HOME", "/tmp", 1);
+        setenv("TERM", "linux", 1);
+        setenv("ZVMM_PLUGIN_ID", id, 1);
+        setenv("ZVMM_PLUGIN_DIR", dir, 1);
+        setenv("ZVMM_HOST_VERSION", "v60", 1);
+        setenv("ZVMM_PLUGIN_UI", "1", 1);
+        execl(entry, entry, (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    int fl = fcntl(out_pipe[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
+    fl = fcntl(in_pipe[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK);
+    *in_fd_out = in_pipe[1];
+    *out_fd_out = out_pipe[0];
+    *pid_out = (int)pid;
+    return 0;
+}
+
+int zvmm_plugin_stop_wait(int pid)
+{
+    if (pid <= 0) return 1;
+    kill(pid, SIGTERM);
+    int st = 0;
+    for (int i = 0; i < 40; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return 1;
+        if (r < 0) return 1;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0) return 1;
+        usleep(10000);
+    }
+    return 0;
+}
+
+int zvmm_plugin_stop(int pid)
+{
+    if (pid <= 0) return 0;
+    kill(pid, SIGTERM);
+    return 0;
+}
+
+int zvmm_plugin_reap(int pid)
+{
+    if (pid <= 0) return 1;
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid) return 1;
+    if (r == 0) return 0;
+    return 1;
+}
+
+int zvmm_plugin_kill(int pid)
+{
+    if (pid <= 0) return 0;
+    kill(pid, SIGKILL);
+    int st = 0;
+    waitpid(pid, &st, WNOHANG);
     return 0;
 }
 

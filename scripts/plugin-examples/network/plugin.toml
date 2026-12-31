@@ -1,0 +1,14 @@
+id = "network"
+name = "网络管理"
+version = "3.0.0"
+api = 2
+min_host = "v60"
+entry = "bin/run"
+category = "工具"
+icon = "network"
+description = "管理全部主机网卡、虚拟网络和 Wi-Fi/诊断"
+
+[ui]
+title = "网络管理"
+width = 960
+height = 820

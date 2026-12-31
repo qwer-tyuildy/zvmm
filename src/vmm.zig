@@ -67,7 +67,8 @@ const Vmm = struct {
     run_dir: []const u8,
     listen_fd: c_int = -1,
     clients: []Client,
-    current_focus: []const u8 = "",
+    current_focus_buf: [64]u8 = @splat(0),
+    current_focus_len: usize = 0,
     last_cfg_mtime: i64 = 0,
     last_cfg_nsec: i64 = 0,
     last_cfg_size: i64 = 0,
@@ -784,6 +785,18 @@ fn startVm(vmm: *Vmm, idx: usize) !void {
             }
             addArgFmt(vmm, &argv, &argc, "dbus,addr=unix:path={s},gl=on", .{bus_z});
         },
+        .virtio_gl_pci => {
+            // Native Linux guests (direct kernel boot): headless virtio-gpu
+            // PCI device with virgl OpenGL + Venus Vulkan (blob resources)
+            // exposed through the host GPU, avoiding VGA fallback.
+            addArgS(vmm.arena, &argv, &argc, "-device");
+            if (vmm.screen_w > 0 and vmm.screen_h > 0) {
+                addArgFmt(vmm, &argv, &argc, "virtio-gpu-gl-pci,xres={d},yres={d},hostmem=256M,blob=true,venus=on", .{ vmm.screen_w, vmm.screen_h });
+            } else {
+                addArgS(vmm.arena, &argv, &argc, "virtio-gpu-gl-pci,hostmem=256M,blob=true,venus=on");
+            }
+            addArgFmt(vmm, &argv, &argc, "dbus,addr=unix:path={s},gl=on", .{bus_z});
+        },
     }
     // display arg must be preceded by "-display"
     // insert it correctly: we appended the value; build with -display properly below
@@ -1111,7 +1124,7 @@ fn pickVictim(vmm: *Vmm, requesting_idx: usize) ?usize {
         if (vm.state != .running) continue;
         if (!vm.cfg.evictable) continue;
         if (vm.cfg.role == .admin) continue;
-        if (vmm.current_focus.len > 0 and std.mem.eql(u8, vmm.current_focus, vm.cfg.name)) continue;
+        if (vmm.current_focus_len > 0 and std.mem.eql(u8, vmm.current_focus_buf[0..vmm.current_focus_len], vm.cfg.name)) continue;
         if (vm.last_used_ms < best_time) {
             best_time = vm.last_used_ms;
             best = i;
@@ -1218,6 +1231,18 @@ fn applyReload(vmm: *Vmm) !void {
     };
 
     std.debug.print("[vmm] reload: {d} VMs, budget={d}MB\n", .{ new_cfg.vms.len, new_cfg.system.memory_budget >> 20 });
+    if (new_cfg.system.share_dir.len > 0 and !validShareTag(new_cfg.system.share_tag)) {
+        std.debug.print("[vmm] reload rejected: invalid share_tag\n", .{});
+        return error.InvalidConfig;
+    }
+    if (new_cfg.system.bridge.len > 0 and !validIfaceName(new_cfg.system.bridge)) {
+        std.debug.print("[vmm] reload rejected: invalid bridge name\n", .{});
+        return error.InvalidConfig;
+    }
+    if (new_cfg.system.memory_budget == 0) {
+        std.debug.print("[vmm] reload rejected: zero memory budget\n", .{});
+        return error.InvalidConfig;
+    }
 
     // 1) remove VMs that disappeared
     var i: usize = 0;
@@ -1393,7 +1418,8 @@ fn handleCommand(vmm: *Vmm, cv: *Client, line: []const u8) void {
             sendLine(cv, "err missing-vm-name\n", .{});
             return;
         };
-        vmm.current_focus = vmm.arena.dupe(u8, name) catch name;
+        vmm.current_focus_len = @min(name.len, vmm.current_focus_buf.len);
+        @memcpy(vmm.current_focus_buf[0..vmm.current_focus_len], name[0..vmm.current_focus_len]);
         if (findVm(vmm, name)) |idx| {
             vmm.vms[idx].last_used_ms = nowMs();
         }
